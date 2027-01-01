@@ -71,8 +71,13 @@ Events:
 ```
 
 {{% alert title="Note" color="primary" %}}
-The above event might show up for the first Pod that Kueue observes, and it will remain
-even if Kueue successfully creates the Workload for the Pod group later.
+When the `FinalizeTerminatingPodGroups` feature gate is enabled (the default), Kueue records
+events about the whole Pod group, such as this one, on its oldest Pod (by name on a tie),
+preferring Pods that Kueue manages, then Pods that are not terminating, and then Pods that
+have not failed. With the feature gate disabled, the event might show up for the first Pod
+that Kueue observes.
+The event remains on that Pod even if Kueue successfully creates the Workload for the Pod
+group later.
 {{% /alert %}}
 
 Once Kueue observes all the Pods for the group, you will see an output similar to the following:

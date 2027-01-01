@@ -2242,6 +2242,39 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 				})
 			})
 
+			ginkgo.It("Should remove the finalizer from a deleted pod when a live pod of its group has no queue name", func() {
+				ginkgo.By("creating a pod group in which one pod has no queue name, so Kueue does not manage it")
+				managedPod := testingpod.MakePod("test-pod1", ns.Name).
+					GroupNameLabel("test-group").
+					GroupTotalCount("2").
+					Request(corev1.ResourceCPU, "1").
+					Queue("test-queue").
+					Obj()
+				unmanagedPod := testingpod.MakePod("test-pod2", ns.Name).
+					GroupNameLabel("test-group").
+					GroupTotalCount("2").
+					Request(corev1.ResourceCPU, "1").
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, managedPod)
+				behavioral.MustCreate(ctx, k8sClient, unmanagedPod)
+				gomega.Expect(managedPod.Labels).To(gomega.HaveKeyWithValue(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue))
+				gomega.Expect(managedPod.Finalizers).To(gomega.ContainElement(podconstants.PodFinalizer))
+				gomega.Expect(unmanagedPod.Labels).NotTo(gomega.HaveKey(constants.ManagedByKueueLabelKey))
+
+				ginkgo.By("deleting the managed pod", func() {
+					gomega.Expect(k8sClient.Delete(ctx, managedPod)).To(gomega.Succeed())
+				})
+
+				ginkgo.By("checking that Kueue removes its finalizer, so the pod is gone, and leaves the other pod alone", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(managedPod), &corev1.Pod{})).To(utiltesting.BeNotFoundError())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					createdPod := &corev1.Pod{}
+					gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unmanagedPod), createdPod)).To(gomega.Succeed())
+					gomega.Expect(createdPod.DeletionTimestamp.IsZero()).To(gomega.BeTrue())
+				})
+			})
+
 			ginkgo.It("Should create the workload for replacement pods only from the live pods when FinalizeTerminatingPodGroups is enabled", func() {
 				const holdFinalizer = "test.example.com/hold"
 				makePod := func(name string) *corev1.Pod {
