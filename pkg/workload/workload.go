@@ -956,10 +956,17 @@ func SetConditionAndUpdate(ctx context.Context,
 
 const PodsNotReadyMessage = "Not all pods are ready or succeeded"
 
-// UnsetQuotaReservationWithCondition sets the QuotaReserved condition to false, clears
-// the admission and set the WorkloadRequeued status.
+// UnsetQuotaReservationWithCondition clears the admission and sets QuotaReserved
+// to false. Count the release only when the workload actually held quota.
 // Returns whether any change was done.
 func UnsetQuotaReservationWithCondition(wl *kueue.Workload, reason, message string, now time.Time) bool {
+	if HasQuotaReservation(wl) {
+		if wl.Status.SchedulingStats == nil {
+			wl.Status.SchedulingStats = &kueue.SchedulingStats{}
+		}
+		stats := wl.Status.SchedulingStats
+		stats.QuotaReleaseCount = new(ptr.Deref(stats.QuotaReleaseCount, 0) + 1)
+	}
 	condition := metav1.Condition{
 		Type:               kueue.WorkloadQuotaReserved,
 		Status:             metav1.ConditionFalse,

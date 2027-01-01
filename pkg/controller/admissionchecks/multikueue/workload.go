@@ -97,6 +97,15 @@ const syncDeferredRequeueAfter = 2 * time.Second
 // why no worker reserved quota.
 const noWorkerReservedQuotaMessagePrefix = "No worker cluster reserved quota: "
 
+// deactivatedOnAllWorkersMessagePrefix starts the admission check message of a
+// workload rejected because every worker deactivated its remote workload.
+const deactivatedOnAllWorkersMessagePrefix = "The workload was deactivated on all worker clusters: "
+
+// dispatchAttemptAnnotation records the local workload's quota-reservation attempt
+// on remote workloads created by MultiKueue, so a stale deactivated remote from an
+// earlier attempt is recreated instead of carrying its rejection over to a new attempt.
+const dispatchAttemptAnnotation = "kueue.x-k8s.io/multikueue-dispatch-attempt"
+
 type wlReconciler struct {
 	client            client.Client
 	helper            *admissioncheck.MultiKueueStoreHelper
@@ -137,6 +146,7 @@ type wlGroup struct {
 	jobAdapter          jobframework.MultiKueueAdapter
 	controllerKey       types.NamespacedName
 	unavailableClusters []string
+	dispatchAttempt     string
 }
 
 type Option func(reconciler *wlReconciler)
@@ -198,20 +208,28 @@ func (g *wlGroup) isElasticReplacedOrScalingUp() bool {
 			scaleUpInProgress)
 }
 
-// bestMatchByCondition returns condition if there is a workload with a specified condition type,
-// the string identifies the remote cluster.
-func (g *wlGroup) bestMatchByCondition(conditionType string) (*metav1.Condition, string) {
+// bestMatchByCondition returns the earliest true condition and its worker.
+// With preferActive, inactive workloads are considered only if no active workload matches.
+func (g *wlGroup) bestMatchByCondition(conditionType string, preferActive bool) (*metav1.Condition, string) {
 	var (
 		bestMatchCond   *metav1.Condition
 		bestMatchRemote string
+		bestPreferred   bool
 	)
 	for remote, wl := range g.remotes {
-		if wl != nil {
-			cond := apimeta.FindStatusCondition(wl.Status.Conditions, conditionType)
-			if cond != nil && cond.Status == metav1.ConditionTrue && (bestMatchCond == nil || cond.LastTransitionTime.Before(&bestMatchCond.LastTransitionTime)) {
-				bestMatchCond = cond
-				bestMatchRemote = remote
-			}
+		if wl == nil {
+			continue
+		}
+		cond := apimeta.FindStatusCondition(wl.Status.Conditions, conditionType)
+		if cond == nil || cond.Status != metav1.ConditionTrue {
+			continue
+		}
+		preferred := preferActive && workload.IsActive(wl)
+		if bestMatchCond == nil || (preferred && !bestPreferred) ||
+			(preferred == bestPreferred && cond.LastTransitionTime.Before(&bestMatchCond.LastTransitionTime)) {
+			bestMatchCond = cond
+			bestMatchRemote = remote
+			bestPreferred = preferred
 		}
 	}
 	return bestMatchCond, bestMatchRemote
@@ -242,6 +260,76 @@ func (g *wlGroup) quotaReservationFailuresMessage() string {
 		failures = append(failures, "unreachable: "+strings.Join(g.unavailableClusters, ", "))
 	}
 	return api.TruncateConditionMessage(noWorkerReservedQuotaMessagePrefix + strings.Join(failures, "; "))
+}
+
+// hasRemoteDeactivatedOnWorker reports whether a worker deactivated its remote workload.
+func (g *wlGroup) hasRemoteDeactivatedOnWorker() bool {
+	for _, wl := range g.remotes {
+		if wl != nil && isDeactivatedOnWorker(g.local, wl, g.dispatchAttempt) {
+			return true
+		}
+	}
+	return false
+}
+
+// pendingAdmission restricts the preferred admission to the workers the workload
+// can run on. It returns the worker to use, a rejection message if none can run
+// the workload, or two empty strings to keep waiting for other candidates.
+func (g *wlGroup) pendingAdmission(admittingRemote, targetCluster string) (string, string) {
+	if targetCluster != "" {
+		target := g.remotes[targetCluster]
+		if target == nil {
+			return "", ""
+		}
+		deactivated := isDeactivatedOnWorker(g.local, target, g.dispatchAttempt)
+		if workload.IsAdmitted(target) && (workload.IsActive(target) || deactivated) {
+			return targetCluster, ""
+		}
+		if deactivated {
+			return "", g.deactivatedOnAllWorkersMessage([]string{targetCluster})
+		}
+		return "", ""
+	}
+
+	if admittingRemote != "" && workload.IsActive(g.remotes[admittingRemote]) {
+		return admittingRemote, ""
+	}
+	if g.mayHaveUnreadRemotes() {
+		return "", ""
+	}
+	for _, wl := range g.remotes {
+		if wl == nil || !isDeactivatedOnWorker(g.local, wl, g.dispatchAttempt) {
+			return "", ""
+		}
+	}
+
+	// Every worker deactivated its workload. The worker cannot release quota
+	// for an admitted, ownerless workload until the job controller completes eviction.
+	if admittingRemote != "" {
+		return admittingRemote, ""
+	}
+	return "", g.deactivatedOnAllWorkersMessage(slices.Sorted(maps.Keys(g.remotes)))
+}
+
+func (g *wlGroup) deactivatedOnAllWorkersMessage(targets []string) string {
+	reasons := make([]string, 0, len(targets))
+	for _, remote := range targets {
+		reasons = append(reasons, deactivationReason(remote, g.remotes[remote]))
+	}
+	return api.TruncateConditionMessage(deactivatedOnAllWorkersMessagePrefix + strings.Join(reasons, "; "))
+}
+
+// deactivationReason names the worker and, when the remote workload records it, the
+// reason for its deactivation. The worker replaces the DeactivationTarget condition
+// with the Evicted condition when it evicts the workload, and an Evicted condition
+// next to a DeactivationTarget one is left from an earlier eviction.
+func deactivationReason(remote string, wl *kueue.Workload) string {
+	for _, condType := range []string{kueue.WorkloadDeactivationTarget, kueue.WorkloadEvicted} {
+		if cond := apimeta.FindStatusCondition(wl.Status.Conditions, condType); cond != nil && cond.Status == metav1.ConditionTrue {
+			return fmt.Sprintf("%s (%s): %s", remote, cond.Reason, cond.Message)
+		}
+	}
+	return remote
 }
 
 // jobHasMultipleWorkloads reports whether the job creates a workload per component,
@@ -698,6 +786,7 @@ func (w *wlReconciler) readGroup(ctx context.Context, local *kueue.Workload, acN
 		jobAdapter:          adapter,
 		controllerKey:       types.NamespacedName{Name: controllerName, Namespace: local.Namespace},
 		unavailableClusters: unavailable,
+		dispatchAttempt:     dispatchAttempt(local),
 	}
 
 	for remote, rClient := range rClients {
@@ -734,12 +823,12 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 	}
 
 	// 3. Finish the local workload when the remote workload is finished.
-	if remoteFinishedCond, remote := group.bestMatchByCondition(kueue.WorkloadFinished); remoteFinishedCond != nil {
+	if remoteFinishedCond, remote := group.bestMatchByCondition(kueue.WorkloadFinished, false); remoteFinishedCond != nil {
 		return w.reconcileRemoteFinished(ctx, log, group, acs, remote, remoteFinishedCond)
 	}
 
 	// 4. Handle workload eviction
-	remoteEvictCond, evictedRemote := group.bestMatchByCondition(kueue.WorkloadEvicted)
+	remoteEvictCond, evictedRemote := group.bestMatchByCondition(kueue.WorkloadEvicted, false)
 	if remoteEvictCond != nil {
 		log = log.WithValues("remote", evictedRemote, "remoteWorkload", klog.KObj(group.remotes[evictedRemote]))
 		ctx = ctrl.LoggerInto(ctx, log)
@@ -754,8 +843,11 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 	// - workloads for which workload priority has changed
 	// - workloads for which the priority boost has changed
 	// - workloads with tolerations added to their PodSets
+	// Remote workloads deactivated by their worker are kept. Recreating them would
+	// reset their admission check retry history, and the worker would reject them again.
 	for rem, remWl := range group.remotes {
-		if remWl != nil && (isRemoteSpecOutOfSync(group.local.Spec, remWl.Spec) || !ptr.Equal(group.local.Spec.PriorityBoost, remWl.Spec.PriorityBoost)) {
+		if remWl != nil && !isDeactivatedOnWorker(group.local, remWl, group.dispatchAttempt) &&
+			(isRemoteSpecOutOfSync(group.local.Spec, remWl.Spec) || !ptr.Equal(group.local.Spec.PriorityBoost, remWl.Spec.PriorityBoost)) {
 			updated, err := updateRemoteWorkload(ctrl.LoggerInto(ctx, log), group.remoteClients[rem].getClient(), group.local, remWl)
 			if err != nil {
 				return reconcile.Result{}, fmt.Errorf("updating remote workload on worker cluster %q: %w", rem, err)
@@ -772,21 +864,33 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 		}
 	}
 
-	// 6. Get the admitting remote.
-	conditionToCheck := kueue.WorkloadAdmitted
-	remoteCond, admittingRemote := group.bestMatchByCondition(conditionToCheck)
+	// 6. While Pending, selecting a deactivated admission would delete other
+	// candidates before they can admit. Keep the existing eviction path once
+	// the manager has started evicting the local workload.
+	pending := acs.State == kueue.CheckStatePending
+	_, admittingRemote := group.bestMatchByCondition(kueue.WorkloadAdmitted, pending)
+	if pending && workload.IsActive(group.local) && !workload.IsEvicted(group.local) &&
+		(admittingRemote != "" || group.hasRemoteDeactivatedOnWorker()) {
+		targetCluster, err := w.singleTargetCluster(ctx, group)
+		if err != nil {
+			return reconcile.Result{}, fmt.Errorf("getting the target worker cluster: %w", err)
+		}
+		var rejectionMessage string
+		admittingRemote, rejectionMessage = group.pendingAdmission(admittingRemote, targetCluster)
+		if rejectionMessage != "" {
+			return reconcile.Result{}, w.updateACS(ctx, group.local, acs, kueue.CheckStateRejected, rejectionMessage)
+		}
+	}
 
-	// 6a. No admitted remote is visible while the admission check is still Ready.
-	if remoteCond == nil && acs.State == kueue.CheckStateReady {
+	// 6a. Converge onto the admitting worker or handle its loss.
+	if admittingRemote != "" {
+		return w.reconcileAdmittingRemote(ctx, log, group, acs, admittingRemote)
+	}
+	if acs.State == kueue.CheckStateReady {
 		return w.reconcileAdmittingRemoteLost(ctx, log, group, acs)
 	}
 
-	// 6b. An admitting remote is visible: converge onto it.
-	if remoteCond != nil {
-		return w.reconcileAdmittingRemote(ctx, log, group, acs, admittingRemote)
-	}
-
-	// 6c. No reachable remote is admitted, so the copied status is stale.
+	// 6b. No admitting remote was selected, so the copied status is stale.
 	// Eviction clears status.clusterName, so while any worker is unreachable a
 	// remote there may still run: keep the status, and retry an evicted workload later.
 	var resetErr error
@@ -931,8 +1035,15 @@ func (w *wlReconciler) reconcileRemoteEviction(
 
 	// workload evicted on manager cluster
 	if workload.IsEvicted(group.local) {
-		if _, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin); err != nil {
+		if group.jobAdapter == nil {
+			return true, reconcile.Result{}, nil
+		}
+		exists, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin)
+		if err != nil {
 			return true, reconcile.Result{}, fmt.Errorf("validating remote controller object on worker cluster %q: %w", evictedRemote, err)
+		}
+		if !exists {
+			return true, reconcile.Result{}, nil
 		}
 
 		deferred, err := group.jobAdapter.SyncJob(ctx, w.client, remoteCl, group.controllerKey, group.local.Name, w.origin)
@@ -1220,6 +1331,48 @@ func addRemoteTolerations(ctx context.Context, remoteClient client.Client, local
 	return true, nil
 }
 
+// isDeactivatedOnWorker reports whether the worker deactivated the remote workload
+// during the local workload's current dispatch attempt, for example because an
+// admission check of the worker was rejected. A deactivated remote with a missing or
+// different attempt annotation is stale (left over from an earlier attempt or created
+// before this annotation existed) and is recreated instead. The manager deactivates a
+// remote workload only after it evicts or deactivates the local one.
+func isDeactivatedOnWorker(local, remote *kueue.Workload, attempt string) bool {
+	if workload.IsActive(remote) || !workload.IsActive(local) || workload.IsEvicted(local) ||
+		isDeactivatedByManagerEviction(remote) {
+		return false
+	}
+	return attempt != "" && remote.Annotations[dispatchAttemptAnnotation] == attempt
+}
+
+// A quota release ends a dispatch attempt, even if the workload reserves quota
+// again in the same second without an eviction. Read both values from the same
+// persisted workload so the marker survives manager restarts and missed events.
+func dispatchAttempt(wl *kueue.Workload) string {
+	if !workload.HasQuotaReservation(wl) {
+		return ""
+	}
+	var releases int64
+	if stats := wl.Status.SchedulingStats; stats != nil {
+		releases = ptr.Deref(stats.QuotaReleaseCount, 0)
+	}
+	return fmt.Sprintf("%s/%d", wl.UID, releases)
+}
+
+// isDeactivatedByManagerEviction reports whether the remote workload was deactivated
+// because the manager evicted the local workload. The local workload can reserve quota
+// again, which clears its Evicted condition, before the manager deletes such a remote.
+// The worker records the cause in the DeactivationTarget condition until it evicts the
+// remote workload, and then in the reason of the Evicted condition.
+func isDeactivatedByManagerEviction(remote *kueue.Workload) bool {
+	if cond := apimeta.FindStatusCondition(remote.Status.Conditions, kueue.WorkloadDeactivationTarget); cond != nil && cond.Status == metav1.ConditionTrue {
+		return cond.Reason == kueue.WorkloadEvictedOnManagerCluster
+	}
+	cond := apimeta.FindStatusCondition(remote.Status.Conditions, kueue.WorkloadEvicted)
+	return cond != nil && cond.Status == metav1.ConditionTrue &&
+		cond.Reason == workloadpatching.ReasonWithCause(kueue.WorkloadDeactivated, kueue.WorkloadEvictedOnManagerCluster)
+}
+
 func isRemoteSpecOutOfSync(local, remote kueue.WorkloadSpec) bool {
 	// The priority boost is updated in place, so a difference in it is not
 	// considered as out-of-sync.
@@ -1269,6 +1422,24 @@ func listComponentWorkloads(ctx context.Context, c client.Client, wl *kueue.Work
 
 	log.V(5).Info("Listed component workloads", "count", len(componentWorkloads.Items))
 	return componentWorkloads, nil
+}
+
+// singleTargetCluster returns the only worker cluster that nominateAndSynchronizeWorkers
+// dispatches the workload to: the cluster of its component workloads or, for an elastic
+// workload, the cluster it runs on. It returns an empty string when there is no such
+// cluster.
+func (w *wlReconciler) singleTargetCluster(ctx context.Context, group *wlGroup) (string, error) {
+	componentWorkloads, err := listComponentWorkloads(ctx, w.client, group.local)
+	if err != nil {
+		return "", err
+	}
+	if clusterName, err := w.getComponentWorkloadsClusterName(group.local, componentWorkloads); clusterName != "" || err != nil {
+		return clusterName, err
+	}
+	if group.IsElasticWorkload() {
+		return workload.ClusterName(group.local), nil
+	}
+	return "", nil
 }
 
 func (w *wlReconciler) getComponentWorkloadsClusterName(wl *kueue.Workload, componentWorkloads *kueue.WorkloadList) (string, error) {
@@ -1379,7 +1550,7 @@ func (w *wlReconciler) syncToSingleCluster(ctx context.Context, group *wlGroup, 
 	for clusterName, remoteWl := range group.remotes {
 		if clusterName == targetCluster {
 			if remoteWl == nil {
-				clone := cloneForCreate(group.local, group.remoteClients[clusterName].origin, false)
+				clone := cloneForCreate(group.local, group.remoteClients[clusterName].origin, group.dispatchAttempt, false)
 				if err := group.remoteClients[clusterName].getClient().Create(ctx, clone); err != nil {
 					err = fmt.Errorf("creating remote workload on worker cluster %q: %w", clusterName, err)
 					errs = append(errs, utillogging.ErrorWithValues(err, "workerCluster", clusterName))
@@ -1503,7 +1674,7 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 	for rem, remoteWl := range group.remotes {
 		if slices.Contains(nominatedWorkers, rem) {
 			if remoteWl == nil {
-				clone := cloneForCreate(group.local, group.remoteClients[rem].origin, true)
+				clone := cloneForCreate(group.local, group.remoteClients[rem].origin, group.dispatchAttempt, true)
 				if err := group.remoteClients[rem].getClient().Create(ctx, clone); err != nil {
 					err = fmt.Errorf("creating remote workload on worker cluster %q: %w", rem, err)
 					errs = append(errs, utillogging.ErrorWithValues(err, "workerCluster", rem))
@@ -2037,7 +2208,7 @@ func (w *wlReconciler) workloadToOpenPreemptionGate(ctx context.Context, group *
 	return workloadToUngateClusterName, singleClusterPreemptionTimeout
 }
 
-func cloneForCreate(orig *kueue.Workload, origin string, preemptionGated bool) *kueue.Workload {
+func cloneForCreate(orig *kueue.Workload, origin, attempt string, preemptionGated bool) *kueue.Workload {
 	remoteWl := &kueue.Workload{}
 	remoteWl.ObjectMeta = api.CloneObjectMetaForCreation(&orig.ObjectMeta)
 	delete(remoteWl.Labels, constants.JobUIDLabel)
@@ -2045,6 +2216,14 @@ func cloneForCreate(orig *kueue.Workload, origin string, preemptionGated bool) *
 		remoteWl.Labels = make(map[string]string, 1)
 	}
 	remoteWl.Labels[kueue.MultiKueueOriginLabel] = origin
+	if attempt != "" {
+		if remoteWl.Annotations == nil {
+			remoteWl.Annotations = make(map[string]string, 1)
+		}
+		remoteWl.Annotations[dispatchAttemptAnnotation] = attempt
+	} else {
+		delete(remoteWl.Annotations, dispatchAttemptAnnotation)
+	}
 	orig.Spec.DeepCopyInto(&remoteWl.Spec)
 
 	if features.Enabled(features.MultiKueueOrchestratedPreemption) && preemptionGated {
