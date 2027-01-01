@@ -48,6 +48,7 @@ func TestCreate(t *testing.T) {
 	owner := &corev1.Pod{}
 	owner.Name = "test-owner"
 	owner.Namespace = metav1.NamespaceDefault
+	owner.UID = "test-owner-uid"
 	ownerKey := types.NamespacedName{Name: owner.Name, Namespace: owner.Namespace}
 	wlName := "test-wl"
 
@@ -77,6 +78,7 @@ func TestCreate(t *testing.T) {
 	truncatedOversizedMessage := oversizedMessage[:maxEventMessageLength-len(truncatedMessageSuffix)] + truncatedMessageSuffix
 
 	tests := map[string]struct {
+		objs        []client.Object
 		createErr   error
 		wantCreated bool
 		wantErr     error
@@ -97,6 +99,32 @@ func TestCreate(t *testing.T) {
 			createErr:   alreadyExistsErr,
 			wantCreated: false,
 			wantEvents:  []utiltesting.EventRecord{},
+		},
+		"ignores AlreadyExists error when the owner owns the existing Workload": {
+			objs: []client.Object{
+				utiltestingapi.MakeWorkload(wlName, metav1.NamespaceDefault).
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), owner.Name, string(owner.UID)).
+					Obj(),
+			},
+			createErr:   alreadyExistsErr,
+			wantCreated: false,
+			wantEvents:  []utiltesting.EventRecord{},
+		},
+		"emits FailedCreateWorkload warning when the owner does not own the existing Workload": {
+			objs: []client.Object{
+				utiltestingapi.MakeWorkload(wlName, metav1.NamespaceDefault).Obj(),
+			},
+			createErr:   alreadyExistsErr,
+			wantCreated: false,
+			wantErr:     errWorkloadNotOwned,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       ownerKey,
+					EventType: corev1.EventTypeWarning,
+					Reason:    ReasonFailedCreateWorkload,
+					Message:   fmt.Sprintf("Failed to create Workload: %v: Pod default/test-owner, Workload default/%s", errWorkloadNotOwned, wlName),
+				},
+			},
 		},
 		"emits FailedCreateWorkload warning on invalid error": {
 			createErr:   invalidErr,
@@ -156,6 +184,7 @@ func TestCreate(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			cl := utiltesting.NewClientBuilder().
+				WithObjects(tc.objs...).
 				WithInterceptorFuncs(interceptor.Funcs{
 					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 						if tc.createErr != nil {
@@ -184,7 +213,7 @@ func TestCreate(t *testing.T) {
 			if tc.wantCreated && getErr != nil {
 				t.Errorf("Expected Workload to be created, got error: %v", getErr)
 			}
-			if !tc.wantCreated && !apierrors.IsNotFound(getErr) {
+			if !tc.wantCreated && len(tc.objs) == 0 && !apierrors.IsNotFound(getErr) {
 				t.Errorf("Expected Workload not to be created, got error: %v", getErr)
 			}
 		})

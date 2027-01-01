@@ -187,6 +187,14 @@ func NewLoadResult(shouldFinalize bool, found bool) *LoadResult {
 	return &LoadResult{ShouldFinalize: shouldFinalize, Found: found}
 }
 
+// JobWithPrebuiltWorkloadAdoption is an optional interface that should be implemented by
+// generic jobs that do not adopt every prebuilt Workload with the name they point at.
+type JobWithPrebuiltWorkloadAdoption interface {
+	// CanAdoptPrebuiltWorkload reports whether the job may adopt wl, a prebuilt
+	// Workload that the job does not own yet.
+	CanAdoptPrebuiltWorkload(ctx context.Context, c client.Client, wl *kueue.Workload) (bool, error)
+}
+
 // ComposableJob is an optional interface that should be implemented by generic jobs
 // composed of multiple API objects.
 type ComposableJob interface {
