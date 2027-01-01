@@ -17,6 +17,7 @@ limitations under the License.
 package raycluster
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -45,10 +47,11 @@ import (
 
 func TestValidateDefault(t *testing.T) {
 	testcases := map[string]struct {
-		oldJob         *rayv1.RayCluster
-		newJob         *rayv1.RayCluster
-		manageAll      bool
-		defaultLqExist bool
+		oldJob                       *rayv1.RayCluster
+		newJob                       *rayv1.RayCluster
+		manageAll                    bool
+		defaultLqExist               bool
+		managedJobsNamespaceSelector labels.Selector
 	}{
 		"unmanaged": {
 			oldJob: testingrayutil.MakeCluster("job", "ns").
@@ -97,12 +100,55 @@ func TestValidateDefault(t *testing.T) {
 			newJob: testingrayutil.MakeCluster("test-job", "").
 				Obj(),
 		},
+		"managed elastic cluster adds ElasticJobSchedulingGate": {
+			oldJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+		},
+		"unmanaged elastic cluster does not add ElasticJobSchedulingGate": {
+			oldJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
+		"elastic cluster without queue when manageAll is true adds ElasticJobSchedulingGate": {
+			manageAll: true,
+			oldJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+		},
+		"elastic cluster in excluded namespace does not add ElasticJobSchedulingGate": {
+			managedJobsNamespaceSelector: labels.SelectorFromSet(labels.Set{"kueue-managed": "true"}),
+			oldJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
 	}
 
 	for name, tc := range testcases {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			builder := utiltesting.NewClientBuilder()
+			if tc.managedJobsNamespaceSelector != nil {
+				builder = builder.WithObjects(utiltesting.MakeNamespace("ns"))
+			}
 			cli := builder.Build()
 			cqCache := schdcache.New(cli)
 			queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
@@ -114,10 +160,11 @@ func TestValidateDefault(t *testing.T) {
 			}
 
 			wh := &RayClusterWebhook{
-				client:                     cli,
-				manageJobsWithoutQueueName: tc.manageAll,
-				queues:                     queueManager,
-				cache:                      cqCache,
+				client:                       cli,
+				manageJobsWithoutQueueName:   tc.manageAll,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+				queues:                       queueManager,
+				cache:                        cqCache,
 			}
 			result := tc.oldJob.DeepCopy()
 			if err := wh.Default(ctx, result); err != nil {
@@ -134,10 +181,11 @@ func TestValidateCreate(t *testing.T) {
 	bigWorkerGroup := testingrayutil.MakeWorkerGroups(jobframework.MaxPodSets)
 
 	testcases := map[string]struct {
-		job          *rayv1.RayCluster
-		manageAll    bool
-		wantErr      error
-		featureGates map[featuregate.Feature]bool
+		job                          *rayv1.RayCluster
+		manageAll                    bool
+		managedJobsNamespaceSelector labels.Selector
+		wantErr                      error
+		featureGates                 map[featuregate.Feature]bool
 	}{
 		"invalid unmanaged": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
@@ -662,6 +710,13 @@ func TestValidateCreate(t *testing.T) {
 					"partial preemption is not supported for worker groups with numOfHosts > 1"),
 			}.ToAggregate(),
 		},
+		"elastic cluster in excluded namespace without ElasticJobSchedulingGate is accepted": {
+			managedJobsNamespaceSelector: labels.SelectorFromSet(labels.Set{"kueue-managed": "true"}),
+			job: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
 		"partial preemption annotations are not validated with the PartialPreemption gate disabled": {
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: false},
 			job: testingrayutil.MakeCluster("job", "ns").Queue("queue").
@@ -676,8 +731,14 @@ func TestValidateCreate(t *testing.T) {
 	for name, tc := range testcases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			builder := utiltesting.NewClientBuilder()
+			if tc.managedJobsNamespaceSelector != nil {
+				builder = builder.WithObjects(utiltesting.MakeNamespace("ns"))
+			}
 			wh := &RayClusterWebhook{
-				manageJobsWithoutQueueName: tc.manageAll,
+				client:                       builder.Build(),
+				manageJobsWithoutQueueName:   tc.manageAll,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
 			}
 			ctx, _ := utiltesting.ContextWithLog(t)
 			warns, result := wh.ValidateCreate(ctx, tc.job)
@@ -686,6 +747,256 @@ func TestValidateCreate(t *testing.T) {
 			}
 			if diff := cmp.Diff(admission.Warnings(nil), warns); diff != "" {
 				t.Errorf("ValidateCreate() warnings mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestDefaultChildRayClusterWithManagedAncestor(t *testing.T) {
+	im := jobframework.NewIntegrationManager()
+	if err := RegisterIntegration(im); err != nil {
+		t.Fatalf("RegisterIntegration() failed: %v", err)
+	}
+	t.Cleanup(im.EnableIntegrationsForTest(t, FrameworkName))
+
+	parentGVK := rayv1.GroupVersion.WithKind("RayCluster")
+
+	testcases := map[string]struct {
+		parent                       *rayv1.RayCluster
+		child                        *rayv1.RayCluster
+		manageAll                    bool
+		managedJobsNamespaceSelector labels.Selector
+		want                         *rayv1.RayCluster
+	}{
+		"child of managed elastic ancestor is gated when manageAll is true": {
+			parent: testingrayutil.MakeCluster("parent-cluster", "ns").
+				UID("parent-uid").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			child: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("parent-cluster", parentGVK, "parent-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			manageAll: true,
+			want: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("parent-cluster", parentGVK, "parent-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+		},
+		"child of managed elastic ancestor is gated when manageAll is false": {
+			parent: testingrayutil.MakeCluster("parent-cluster", "ns").
+				UID("parent-uid").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			child: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("parent-cluster", parentGVK, "parent-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			manageAll: false,
+			want: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("parent-cluster", parentGVK, "parent-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+		},
+		"child of managed elastic ancestor in excluded namespace is not gated": {
+			parent: testingrayutil.MakeCluster("parent-cluster", "ns").
+				UID("parent-uid").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			child: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("parent-cluster", parentGVK, "parent-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			manageAll:                    true,
+			managedJobsNamespaceSelector: labels.SelectorFromSet(labels.Set{"kueue-managed": "true"}),
+			want: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("parent-cluster", parentGVK, "parent-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
+		"child of managed non-elastic ancestor is not gated": {
+			parent: testingrayutil.MakeCluster("parent-cluster", "ns").
+				UID("parent-uid").
+				Queue("queue").
+				Obj(),
+			child: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("parent-cluster", parentGVK, "parent-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			manageAll: true,
+			want: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("parent-cluster", parentGVK, "parent-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cli := utiltesting.NewClientBuilder(rayv1.AddToScheme).WithObjects(utiltesting.MakeNamespace("ns"), tc.parent).Build()
+			cqCache := schdcache.New(cli)
+			queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
+			wh := &RayClusterWebhook{
+				integrationManager:           im,
+				client:                       cli,
+				manageJobsWithoutQueueName:   tc.manageAll,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+				queues:                       queueManager,
+				cache:                        cqCache,
+			}
+
+			child := tc.child.DeepCopy()
+			if err := wh.Default(ctx, child); err != nil {
+				t.Fatalf("unexpected Default() error: %v", err)
+			}
+			if diff := cmp.Diff(tc.want, child); diff != "" {
+				t.Errorf("Default() mismatch (-want +got):\n%s", diff)
+			}
+			if _, err := wh.ValidateCreate(ctx, child); err != nil {
+				t.Errorf("unexpected ValidateCreate() error after Default(): %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateUpdateChildRayClusterWithManagedAncestor(t *testing.T) {
+	im := jobframework.NewIntegrationManager()
+	if err := RegisterIntegration(im); err != nil {
+		t.Fatalf("RegisterIntegration() failed: %v", err)
+	}
+	t.Cleanup(im.EnableIntegrationsForTest(t, FrameworkName))
+
+	parentGVK := rayv1.GroupVersion.WithKind("RayCluster")
+	deletionTime := time.Now()
+
+	testcases := map[string]struct {
+		parent       *rayv1.RayCluster
+		oldChild     *rayv1.RayCluster
+		newChild     *rayv1.RayCluster
+		manageAll    bool
+		featureGates map[featuregate.Feature]bool
+		wantErr      error
+		wantErrIs    error
+	}{
+		"elastic child of non-elastic managed ancestor can add ungated worker group on update": {
+			parent: testingrayutil.MakeCluster("parent-cluster", "ns").
+				UID("parent-uid").
+				Queue("queue").
+				Obj(),
+			oldChild: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("parent-cluster", parentGVK, "parent-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newChild: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("parent-cluster", parentGVK, "parent-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				WithWorkerGroups(
+					*testingrayutil.MakeWorkerGroup("workers-group-0", 1).Obj(),
+					*testingrayutil.MakeWorkerGroup("new-worker-group", 1).Obj(),
+				).
+				Obj(),
+			manageAll: true,
+		},
+		"elastic child of elastic managed ancestor rejects new ungated worker group on update": {
+			parent: testingrayutil.MakeCluster("parent-cluster", "ns").
+				UID("parent-uid").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			oldChild: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("parent-cluster", parentGVK, "parent-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+			newChild: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("parent-cluster", parentGVK, "parent-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				WithWorkerGroups(
+					*testingrayutil.MakeWorkerGroup("workers-group-0", 1).SchedulingGate(kueue.ElasticJobSchedulingGate).Obj(),
+					*testingrayutil.MakeWorkerGroup("new-worker-group", 1).Obj(),
+				).
+				Obj(),
+			manageAll: true,
+			wantErr: field.ErrorList{
+				field.Invalid(
+					workerGroupSpecsPath.Index(1).Child("template", "spec", "schedulingGates"),
+					[]corev1.PodSchedulingGate(nil),
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+			}.ToAggregate(),
+		},
+		"deleting elastic child with missing owner allows finalizer removal": {
+			oldChild: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("missing-parent", parentGVK, "missing-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				DeletionTimestamp(deletionTime).
+				Finalizers("ray.io/test-finalizer").
+				Obj(),
+			newChild: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("missing-parent", parentGVK, "missing-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				DeletionTimestamp(deletionTime).
+				Obj(),
+			manageAll: true,
+		},
+		"deleting elastic child with missing owner fails when SkipAncestorCheckForDeletedWorkloads is disabled": {
+			oldChild: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("missing-parent", parentGVK, "missing-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				DeletionTimestamp(deletionTime).
+				Finalizers("ray.io/test-finalizer").
+				Obj(),
+			newChild: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("missing-parent", parentGVK, "missing-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				DeletionTimestamp(deletionTime).
+				Obj(),
+			manageAll:    true,
+			featureGates: map[featuregate.Feature]bool{features.SkipAncestorCheckForDeletedWorkloads: false},
+			wantErrIs:    jobframework.ErrWorkloadOwnerNotFound,
+		},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder := utiltesting.NewClientBuilder(rayv1.AddToScheme).WithObjects(utiltesting.MakeNamespace("ns"))
+			if tc.parent != nil {
+				builder = builder.WithObjects(tc.parent)
+			}
+			cli := builder.Build()
+			cqCache := schdcache.New(cli)
+			queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
+			wh := &RayClusterWebhook{
+				integrationManager:         im,
+				client:                     cli,
+				manageJobsWithoutQueueName: tc.manageAll,
+				queues:                     queueManager,
+				cache:                      cqCache,
+			}
+
+			warns, err := wh.ValidateUpdate(ctx, tc.oldChild, tc.newChild)
+			if tc.wantErrIs != nil {
+				if !errors.Is(err, tc.wantErrIs) {
+					t.Errorf("ValidateUpdate() error = %v, want %v", err, tc.wantErrIs)
+				}
+			} else if diff := cmp.Diff(tc.wantErr, err); diff != "" {
+				t.Errorf("ValidateUpdate() error mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(admission.Warnings(nil), warns); diff != "" {
+				t.Errorf("ValidateUpdate() warnings mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -857,6 +1168,88 @@ func TestValidateUpdate(t *testing.T) {
 				),
 			}.ToAggregate(),
 			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+		},
+		"legacy ungated elastic cluster allows metadata-only update": {
+			oldJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Label("app", "demo").
+				Obj(),
+		},
+		"removing ElasticJobSchedulingGate from elastic cluster on update is rejected": {
+			oldJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					workerGroupSpecsPath.Index(0).Child("template", "spec", "schedulingGates"),
+					[]corev1.PodSchedulingGate(nil),
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+				field.Invalid(
+					headGroupSpecsPath.Child("template", "spec", "schedulingGates"),
+					[]corev1.PodSchedulingGate(nil),
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+			}.ToAggregate(),
+		},
+		"removing ElasticJobSchedulingGate from elastic cluster on update is allowed when ElasticJobsViaWorkloadSlices is disabled": {
+			oldJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
+		},
+		"adding new ungated worker group to legacy elastic cluster on update is rejected": {
+			oldJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				WithWorkerGroups(
+					*testingrayutil.MakeWorkerGroup("workers-group-0", 1).Obj(),
+					*testingrayutil.MakeWorkerGroup("new-worker-group", 1).Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					workerGroupSpecsPath.Index(1).Child("template", "spec", "schedulingGates"),
+					[]corev1.PodSchedulingGate(nil),
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+			}.ToAggregate(),
+		},
+		"adding new ungated worker group to legacy elastic cluster on update is allowed when ElasticJobsViaWorkloadSlices is disabled": {
+			oldJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				WithWorkerGroups(
+					*testingrayutil.MakeWorkerGroup("workers-group-0", 1).Obj(),
+					*testingrayutil.MakeWorkerGroup("new-worker-group", 1).Obj(),
+				).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 		},
 	}
 

@@ -131,7 +131,7 @@ func (m *IntegrationManager) WorkloadShouldBeSuspended(ctx context.Context, jobO
 	for _, opt := range opts {
 		opt(&options)
 	}
-	if options.deletingObjectTolerance && skipCheckForDeletedObject(jobObj) {
+	if options.deletingObjectTolerance && SkipCheckForDeletedObject(jobObj) {
 		ctrl.LoggerFrom(ctx).V(3).Info("Skipping suspend check for an object that is being deleted", "object", klog.KObj(jobObj))
 		return false, nil
 	}
@@ -151,6 +151,12 @@ func (m *IntegrationManager) WorkloadShouldBeSuspended(ctx context.Context, jobO
 		return namespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector)
 	}
 	return false, nil
+}
+
+// NamespaceMatchesSelector returns true if the namespace matches the given selector.
+// If the selector is nil, all namespaces are considered matching.
+func NamespaceMatchesSelector(ctx context.Context, k8sClient client.Client, namespace string, selector labels.Selector) (bool, error) {
+	return namespaceMatchesSelector(ctx, k8sClient, namespace, selector)
 }
 
 // namespaceMatchesSelector returns true if the namespace matches the given selector.

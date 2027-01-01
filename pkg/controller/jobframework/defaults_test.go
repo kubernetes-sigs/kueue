@@ -365,3 +365,101 @@ func newDefaultsIntegrationManager(t *testing.T) *IntegrationManager {
 	}
 	return manager
 }
+
+type shouldManageTestJob struct {
+	GenericJob
+	obj  client.Object
+	skip bool
+}
+
+func (j *shouldManageTestJob) Object() client.Object     { return j.obj }
+func (j *shouldManageTestJob) Skip(context.Context) bool { return j.skip }
+
+func TestShouldManageJob(t *testing.T) {
+	integrationManager := newDefaultsIntegrationManager(t)
+	t.Cleanup(integrationManager.EnableIntegrationsForTest(t, "batch/job"))
+	managedNamespace := utiltesting.MakeNamespaceWrapper("managed-ns").Label(corev1.LabelMetadataName, "managed-ns").Obj()
+	unmanagedNamespace := utiltesting.MakeNamespaceWrapper("unmanaged-ns").Label(corev1.LabelMetadataName, "unmanaged-ns").Obj()
+	parent := utiltestingjob.MakeJob("parent", managedNamespace.Name).UID("parent").Queue("default").Obj()
+	ls := utiltestingapi.MakeManagedJobsNamespaceSelector().MatchExpressions(
+		utiltestingapi.MakeMatchExpression().
+			Key(corev1.LabelMetadataName).
+			Operator(metav1.LabelSelectorOpNotIn).
+			Values(unmanagedNamespace.Name).
+			Obj(),
+	).Obj()
+	namespaceSelector, err := metav1.LabelSelectorAsSelector(ls)
+	if err != nil {
+		t.Fatalf("LabelSelectorAsSelector() error = %v", err)
+	}
+
+	cases := map[string]struct {
+		job                        *shouldManageTestJob
+		manageJobsWithoutQueueName bool
+		wantManaged                bool
+	}{
+		"job with queue name in managed ns": {
+			job: &shouldManageTestJob{
+				obj: utiltestingjob.MakeJob("test-job", managedNamespace.Name).Queue("default").Obj(),
+			},
+			wantManaged: true,
+		},
+		"job with queue name in unmanaged ns": {
+			job: &shouldManageTestJob{
+				obj: utiltestingjob.MakeJob("test-job", unmanagedNamespace.Name).Queue("default").Obj(),
+			},
+			wantManaged: false,
+		},
+		"job without queue name when manageAll is false": {
+			job: &shouldManageTestJob{
+				obj: utiltestingjob.MakeJob("test-job", managedNamespace.Name).Obj(),
+			},
+			wantManaged: false,
+		},
+		"job without queue name in managed ns when manageAll is true": {
+			job: &shouldManageTestJob{
+				obj: utiltestingjob.MakeJob("test-job", managedNamespace.Name).Obj(),
+			},
+			manageJobsWithoutQueueName: true,
+			wantManaged:                true,
+		},
+		"job without queue name in unmanaged ns when manageAll is true": {
+			job: &shouldManageTestJob{
+				obj: utiltestingjob.MakeJob("test-job", unmanagedNamespace.Name).Obj(),
+			},
+			manageJobsWithoutQueueName: true,
+			wantManaged:                false,
+		},
+		"job with managed ancestor": {
+			job: &shouldManageTestJob{
+				obj: utiltestingjob.MakeJob("test-job", managedNamespace.Name).
+					Queue("default").
+					OwnerReference(parent.Name, batchv1.SchemeGroupVersion.WithKind("Job")).
+					Obj(),
+			},
+			wantManaged: false,
+		},
+		"job skipped via JobWithSkip": {
+			job: &shouldManageTestJob{
+				obj:  utiltestingjob.MakeJob("test-job", managedNamespace.Name).Queue("default").Obj(),
+				skip: true,
+			},
+			wantManaged: false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cli := utiltesting.NewClientBuilder().WithObjects(managedNamespace, unmanagedNamespace, parent, tc.job.obj).Build()
+			ctx, _ := utiltesting.ContextWithLog(t)
+
+			got, err := integrationManager.ShouldManageJob(ctx, tc.job, cli, tc.manageJobsWithoutQueueName, namespaceSelector)
+			if err != nil {
+				t.Fatalf("ShouldManageJob() unexpected error: %v", err)
+			}
+			if got != tc.wantManaged {
+				t.Errorf("ShouldManageJob() = %v, want %v", got, tc.wantManaged)
+			}
+		})
+	}
+}
