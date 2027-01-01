@@ -235,6 +235,163 @@ func TestBuildPodTemplateVolumeDevices(t *testing.T) {
 	}
 }
 
+func TestBuildPodTemplateLimitRangeDefaults(t *testing.T) {
+	containerDefaults := utiltesting.MakeLimitRange("container-defaults", TestNamespace).
+		WithValue("DefaultRequest", corev1.ResourceCPU, "500m").
+		WithValue("Default", corev1.ResourceCPU, "2").
+		WithValue("DefaultRequest", corev1.ResourceMemory, "1Gi").
+		Obj()
+	podDefaults := utiltesting.MakeLimitRange("pod-defaults", TestNamespace).
+		WithType(corev1.LimitTypePod).
+		WithValue("DefaultRequest", corev1.ResourceCPU, "3").
+		Obj()
+	otherNamespaceDefaults := utiltesting.MakeLimitRange("container-defaults", "other").
+		WithValue("DefaultRequest", corev1.ResourceCPU, "500m").
+		Obj()
+	errListLimitRanges := errors.New("list LimitRanges error")
+	requirements := func(requests, limits corev1.ResourceList) corev1.ResourceRequirements {
+		return corev1.ResourceRequirements{Requests: requests, Limits: limits}
+	}
+
+	type podResources struct {
+		InitContainers []corev1.ResourceRequirements
+		Containers     []corev1.ResourceRequirements
+		Pod            *corev1.ResourceRequirements
+	}
+	cases := map[string]struct {
+		limitRanges []corev1.LimitRange
+		listErr     error
+		podSet      *kueue.PodSet
+		want        podResources
+		wantErr     error
+	}{
+		"without a LimitRange, only limits are copied to missing requests": {
+			podSet: utiltestingapi.MakePodSet("workers", 1).Limit(corev1.ResourceCPU, "1").Obj(),
+			want: podResources{
+				Containers: []corev1.ResourceRequirements{requirements(
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				)},
+			},
+		},
+		"missing container requests and limits get the LimitRange defaults": {
+			limitRanges: []corev1.LimitRange{*containerDefaults},
+			podSet:      utiltestingapi.MakePodSet("workers", 1).Obj(),
+			want: podResources{
+				Containers: []corev1.ResourceRequirements{requirements(
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("1Gi")},
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+				)},
+			},
+		},
+		"explicit requests and limits are kept": {
+			limitRanges: []corev1.LimitRange{*containerDefaults},
+			podSet: utiltestingapi.MakePodSet("workers", 1).
+				Request(corev1.ResourceCPU, "4").
+				Limit(corev1.ResourceCPU, "8").
+				Request(corev1.ResourceMemory, "3Gi").
+				Obj(),
+			want: podResources{
+				Containers: []corev1.ResourceRequirements{requirements(
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("3Gi")},
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+				)},
+			},
+		},
+		"a limit without a request is copied before the LimitRange default request applies": {
+			limitRanges: []corev1.LimitRange{*containerDefaults},
+			podSet:      utiltestingapi.MakePodSet("workers", 1).Limit(corev1.ResourceCPU, "1").Obj(),
+			want: podResources{
+				Containers: []corev1.ResourceRequirements{requirements(
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")},
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				)},
+			},
+		},
+		"init containers get the LimitRange defaults": {
+			limitRanges: []corev1.LimitRange{*containerDefaults},
+			podSet: utiltestingapi.MakePodSet("workers", 1).
+				InitContainers(corev1.Container{Name: "init", Image: "image"}).
+				Request(corev1.ResourceCPU, "1").
+				Request(corev1.ResourceMemory, "1Gi").
+				Obj(),
+			want: podResources{
+				InitContainers: []corev1.ResourceRequirements{requirements(
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("1Gi")},
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+				)},
+				Containers: []corev1.ResourceRequirements{requirements(
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")},
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+				)},
+			},
+		},
+		"pod-level resources get the pod LimitRange defaults": {
+			limitRanges: []corev1.LimitRange{*podDefaults},
+			podSet:      utiltestingapi.MakePodSet("workers", 1).PodLevelLimit(corev1.ResourceMemory, "4Gi").Obj(),
+			want: podResources{
+				Containers: []corev1.ResourceRequirements{{}},
+				Pod: &corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3"), corev1.ResourceMemory: resource.MustParse("4Gi")},
+					Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("4Gi")},
+				},
+			},
+		},
+		"a LimitRange in another namespace is ignored": {
+			limitRanges: []corev1.LimitRange{*otherNamespaceDefaults},
+			podSet:      utiltestingapi.MakePodSet("workers", 1).Obj(),
+			want:        podResources{Containers: []corev1.ResourceRequirements{{}}},
+		},
+		"an error listing LimitRanges is returned": {
+			listErr: errListLimitRanges,
+			podSet:  utiltestingapi.MakePodSet("workers", 1).Obj(),
+			wantErr: errListLimitRanges,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder, ctx := getClientBuilder(ctx)
+			builder = builder.WithLists(&corev1.LimitRangeList{Items: tc.limitRanges})
+			if tc.listErr != nil {
+				builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, ok := list.(*corev1.LimitRangeList); ok {
+							return tc.listErr
+						}
+						return cl.List(ctx, list, opts...)
+					},
+				})
+			}
+			c := &Controller{client: builder.Build()}
+			wl := utiltestingapi.MakeWorkload("wl", TestNamespace).Obj()
+			original := tc.podSet.DeepCopy()
+			got, err := c.buildPodTemplate(ctx, wl, "template", tc.podSet, &kueue.PodSetAssignment{Name: "workers"})
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("Unexpected error (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(original, tc.podSet); diff != "" {
+				t.Errorf("PodSet changed (-want,+got):\n%s", diff)
+			}
+			if err != nil {
+				return
+			}
+			spec := got.Template.Spec
+			gotResources := podResources{Pod: spec.Resources}
+			for _, c := range spec.InitContainers {
+				gotResources.InitContainers = append(gotResources.InitContainers, c.Resources)
+			}
+			for _, c := range spec.Containers {
+				gotResources.Containers = append(gotResources.Containers, c.Resources)
+			}
+			if diff := cmp.Diff(tc.want, gotResources, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected PodTemplate resources (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestClearStaleAdmissionAnnotations(t *testing.T) {
 	template := corev1.PodTemplateSpec{
 		Annotations: map[string]string{
