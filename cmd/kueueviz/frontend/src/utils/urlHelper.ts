@@ -26,7 +26,7 @@ export const getBackendWebSocketUrl = (): string => {
   // host leaves just "wss://". That string is not empty, but it has no host
   // to build on, so treat it as if nothing was set.
   if (backendUrl && !backendUrl.endsWith("://")) {
-    return backendUrl;
+    return backendUrl.replace(/\/+$/, "");
   }
   // Nothing is set, so use the origin of the page itself. This is the
   // kueueViz.ingress.enabled layout: one ingress routes /ws, /api and /auth to

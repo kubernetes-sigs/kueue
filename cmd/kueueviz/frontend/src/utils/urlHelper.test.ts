@@ -119,6 +119,11 @@ describe("convertWebSocketToHttp", () => {
 // getBackendHttpUrl
 // ---------------------------------------------------------------------------
 describe("getBackendHttpUrl", () => {
+  it("removes trailing slashes before an auth path is appended", () => {
+    env.REACT_APP_WEBSOCKET_URL = "wss://backend.example///";
+    expect(getBackendHttpUrl() + "/auth/status").toBe("https://backend.example/auth/status");
+  });
+
   it("derives an http URL from the configured ws backend URL", () => {
     env.REACT_APP_WEBSOCKET_URL = "ws://backend:8080";
     expect(getBackendHttpUrl()).toBe("http://backend:8080");
@@ -142,6 +147,14 @@ describe("buildWebSocketUrl", () => {
     env.REACT_APP_WEBSOCKET_URL = "ws://backend:8080";
     expect(buildWebSocketUrl("/ws/workloads")).toBe("ws://backend:8080/ws/workloads");
   });
+
+  it.each(["ws://backend:8080", "wss://dashboard.example/kueue"])(
+    "joins a backend ending in a slash to the workload endpoint: %s",
+    (base) => {
+      env.REACT_APP_WEBSOCKET_URL = base + "/";
+      expect(buildWebSocketUrl("/ws/workloads")).toBe(base + "/ws/workloads");
+    }
+  );
 
   it("does not insert a separator if the path lacks a leading slash", () => {
     env.REACT_APP_WEBSOCKET_URL = "ws://backend:8080";
