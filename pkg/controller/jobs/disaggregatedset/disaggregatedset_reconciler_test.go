@@ -33,12 +33,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/component-base/featuregate"
+	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
+	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -51,6 +53,7 @@ import (
 	testinglws "sigs.k8s.io/kueue/pkg/util/testingjobs/leaderworkerset"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	testingsts "sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
+	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 )
 
 const (
@@ -942,5 +945,78 @@ func TestReconciler(t *testing.T) {
 				t.Errorf("Fetched %d owners one by one, want %d", ownerGets.Load(), *tc.wantOwnerGets)
 			}
 		})
+	}
+}
+
+func TestReconcileDeletesOwnerAfterLastBlockingWorkloadIsRemoved(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	fakeClock := testingclock.NewFakeClock(now)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	ds := testingds.MakeDisaggregatedSet(testDS, testNS).
+		UID(testDS).
+		Queue("lq").
+		Slices(1).
+		Roles(testingds.MakeRole("prefill").Replicas(1)).
+		Obj()
+	deactivated := utiltestingapi.MakeWorkload(GetWorkloadName(testDS, testDS, 0), testNS).
+		JobUID(testDS).
+		OwnerReference(gvk, testDS, testDS).
+		Active(false).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadEvicted,
+			Status:             metav1.ConditionTrue,
+			Reason:             workloadpatching.ReasonWithCause(kueue.WorkloadDeactivated, kueue.WorkloadRequeuingLimitExceeded),
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		Obj()
+	blocking := utiltestingapi.MakeWorkload(GetWorkloadName(testDS, testDS, 1), testNS).
+		JobUID(testDS).
+		OwnerReference(gvk, testDS, testDS).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+		AdmittedAt(true, now).
+		Obj()
+	clientBuilder := utiltesting.NewClientBuilder(disaggregatedsetv1.AddToScheme, leaderworkersetv1.AddToScheme)
+	kClient := clientBuilder.WithObjects(ds, deactivated, blocking).Build()
+	reconciler, err := NewReconciler(ctx, kClient, utiltesting.AsIndexer(clientBuilder), &utiltesting.EventRecorder{},
+		jobframework.WithClock(fakeClock),
+		jobframework.WithIntegrationManager(newTestIntegrationManager(t)),
+		jobframework.WithObjectRetentionPolicies(&configapi.ObjectRetentionPolicies{
+			Workloads: &configapi.WorkloadRetentionPolicy{
+				AfterDeactivatedByKueue: &metav1.Duration{Duration: time.Minute},
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Creating the reconciler: %v", err)
+	}
+	request := reconcile.Request{Name: testDS, Namespace: testNS}
+
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("First Reconcile() error = %v", err)
+	}
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(blocking), &kueue.Workload{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("Blocking Workload still exists after the first reconcile: %v", err)
+	}
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(ds), &disaggregatedsetv1.DisaggregatedSet{}); err != nil {
+		t.Fatalf("DisaggregatedSet was deleted while the deactivated Workload remained: %v", err)
+	}
+
+	result, err := reconciler.Reconcile(ctx, request)
+	if err != nil {
+		t.Fatalf("Second Reconcile() error = %v", err)
+	}
+	if result.RequeueAfter != time.Minute {
+		t.Errorf("RequeueAfter = %v, want %v", result.RequeueAfter, time.Minute)
+	}
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(ds), &disaggregatedsetv1.DisaggregatedSet{}); err != nil {
+		t.Fatalf("DisaggregatedSet was deleted before its deactivation retention period expired: %v", err)
+	}
+
+	fakeClock.Step(time.Minute)
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("Third Reconcile() error = %v", err)
+	}
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(ds), &disaggregatedsetv1.DisaggregatedSet{}); !apierrors.IsNotFound(err) {
+		t.Errorf("DisaggregatedSet still exists after its last blocking Workload was removed and retention expired: %v", err)
 	}
 }

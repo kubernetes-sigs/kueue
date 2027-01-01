@@ -23,6 +23,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
@@ -36,6 +37,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -94,6 +96,8 @@ type Reconciler struct {
 	roleTracker                  *roletracker.RoleTracker
 	customLabels                 *metrics.CustomLabels
 	queues                       *qcache.Manager
+	clock                        clock.Clock
+	workloadRetentionPolicy      jobframework.WorkloadRetentionPolicy
 }
 
 func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexer, eventRecorder events.EventRecorder, opts ...jobframework.Option) (jobframework.JobReconcilerInterface, error) {
@@ -111,6 +115,8 @@ func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexe
 		roleTracker:                  options.RoleTracker,
 		customLabels:                 options.CustomLabels,
 		queues:                       options.Queues,
+		clock:                        options.Clock,
+		workloadRetentionPolicy:      options.WorkloadRetentionPolicy,
 	}, nil
 }
 
@@ -136,7 +142,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return jobframework.WatchWorkloadPriorityClasses(b, mgr.GetClient(), gvk, nil).Complete(r)
 }
 
-// +kubebuilder:rbac:groups=disaggregatedset.x-k8s.io,resources=disaggregatedsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=disaggregatedset.x-k8s.io,resources=disaggregatedsets,verbs=get;list;watch;delete
 
 func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
@@ -165,19 +171,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// Pods are reconciled after the Workloads, so that they join existing ones.
 	// A Workload that fails for one slice does not hold up the Pods of the
 	// others. A Pod of a slice without a Workload stays gated.
-	wlErr := r.reconcileWorkloads(ctx, ds, desired)
-	return reconcile.Result{}, errors.Join(wlErr, r.reconcilePods(ctx, ds, desired))
+	ownerDeleted, retentionRequeueAfter, wlErr := r.reconcileWorkloads(ctx, ds, desired)
+	if ownerDeleted {
+		return reconcile.Result{}, wlErr
+	}
+	return reconcile.Result{RequeueAfter: retentionRequeueAfter}, errors.Join(wlErr, r.reconcilePods(ctx, ds, desired))
 }
 
-func (r *Reconciler) reconcileWorkloads(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, desired []kueue.PodSet) error {
+func (r *Reconciler) reconcileWorkloads(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, desired []kueue.PodSet) (bool, time.Duration, error) {
 	wlList := &kueue.WorkloadList{}
 	if err := r.client.List(ctx, wlList, client.InNamespace(ds.Namespace),
 		client.MatchingFields{indexer.OwnerReferenceUID: string(ds.UID)},
 	); err != nil {
-		return fmt.Errorf("listing Workloads: %w", err)
+		return false, 0, fmt.Errorf("listing Workloads: %w", err)
 	}
 
 	toCreate, toUpdate, toRecover, toDelete := filterWorkloads(ds, wlList.Items)
+	deleteOwner, requeueAfter := jobframework.EvaluateOwnerDeactivationRetention(wlList.Items, len(toCreate) > 0, r.workloadRetentionPolicy, r.clock.Now())
+	if deleteOwner {
+		return true, 0, jobframework.DeleteOwnerAfterDeactivation(ctx, r.client, ds, r.record)
+	}
 
 	// The branches hold disjoint sets of Workloads, so one failing is no reason
 	// to abandon the others, as in the LeaderWorkerSet reconciler.
@@ -200,7 +213,7 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, ds *disaggregatedse
 			return r.deleteWorkload(ctx, ds, toDelete[i])
 		})
 	})
-	return eg.Wait()
+	return false, requeueAfter, eg.Wait()
 }
 
 // filterWorkloads compares the slices of a DisaggregatedSet with its existing
