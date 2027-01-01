@@ -131,8 +131,16 @@ rules:
   resources:
   - deployments
   - replicasets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - apps
+  resources:
   - statefulsets
   verbs:
+  - delete
   - get
   - list
   - watch
@@ -197,6 +205,7 @@ rules:
   resources:
   - disaggregatedsets
   verbs:
+  - delete
   - get
   - list
   - watch
@@ -364,6 +373,7 @@ rules:
   resources:
   - leaderworkersets
   verbs:
+  - delete
   - get
   - list
   - watch
