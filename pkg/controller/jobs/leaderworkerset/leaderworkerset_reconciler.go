@@ -100,6 +100,9 @@ const controllerName = "leaderworkerset"
 
 func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexer, eventRecorder events.EventRecorder, opts ...jobframework.Option) (jobframework.JobReconcilerInterface, error) {
 	options := jobframework.ProcessOptions(opts...)
+	if options.IntegrationManager == nil {
+		options.IntegrationManager = jobframework.NewIntegrationManager()
+	}
 
 	return &Reconciler{
 		integrationManager:           options.IntegrationManager,
@@ -133,16 +136,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WithOptions(controller.Options{
 			LogConstructor: roletracker.NewLogConstructor(r.roleTracker, "leaderworkerset-reconciler"),
 		})
-	return jobframework.WatchWorkloadPriorityClasses(b, mgr.GetClient(), gvk, r.managedRequests).Complete(r)
-}
-
-// managedRequests skips the LeaderWorkerSets Kueue does not manage, as the event
-// predicate does: Reconcile would create Workloads for them.
-func (r *Reconciler) managedRequests(ctx context.Context, obj client.Object) []reconcile.Request {
-	if !r.isManaged(ctx, obj) {
-		return nil
-	}
-	return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(obj)}}
+	return jobframework.WatchWorkloadPriorityClasses(b, mgr.GetClient(), gvk, nil).Complete(r)
 }
 
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch
@@ -156,6 +150,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if lws == nil {
+		pods, err := r.getPods(ctx, req)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.reconcilePods(ctx, nil, nil, pods)
+	}
+	if !lws.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	// Workload, Pod and WorkloadPriorityClass events bypass the predicate.
+	managed, err := r.isManaged(ctx, lws)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("determining if LeaderWorkerSet is managed: %w", err)
+	}
+	if !managed {
+		return ctrl.Result{}, nil
+	}
 
 	statefulSets, err := r.getStatefulSets(ctx, req)
 	if err != nil {
@@ -167,12 +179,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return ctrl.Result{}, err
 	}
 
-	// If the LeaderWorkerSet is deleted, there is nothing to do with the workloads.
-	if lws != nil {
-		err = r.reconcileWorkloads(ctx, lws)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
+	err = r.reconcileWorkloads(ctx, lws)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Reconcile Pods only after reconciling workloads to ensure all workloads are recreated if needed.
@@ -213,7 +222,13 @@ func (r *Reconciler) getPods(ctx context.Context, req reconcile.Request) ([]core
 	if err != nil {
 		return nil, fmt.Errorf("listing Pods: %w", err)
 	}
-	return pods.Items, nil
+	managed := pods.Items[:0]
+	for _, pod := range pods.Items {
+		if pod.Annotations[podconstants.SuspendedByParentAnnotation] == FrameworkName {
+			managed = append(managed, pod)
+		}
+	}
+	return managed, nil
 }
 
 func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet) error {
@@ -603,8 +618,13 @@ func (r *Reconciler) reconcilePod(ctx context.Context, lws *leaderworkersetv1.Le
 	}
 	log.V(5).Info("Reconcile LeaderWorkerSet Pod")
 
-	// Kueue stops managing the Pods of a deleted LeaderWorkerSet or StatefulSet, so it releases them.
+	// Kueue stops managing unadopted Pods of a deleted LeaderWorkerSet or StatefulSet, so it releases them.
+	// Adopted Pods belong to a pod group managed by the pod controller and stay queued for their Workload.
 	if lws == nil || sts == nil {
+		if pod.Labels[constants.ManagedByKueueLabelKey] == constants.ManagedByKueueLabelValue {
+			log.V(5).Info("Skipped ungating adopted LeaderWorkerSet Pod")
+			return nil
+		}
 		var ungated bool
 		err := clientutil.Patch(ctx, r.client, pod, func() (bool, error) {
 			ungated = utilstatefulset.UngatePod(pod)
@@ -703,30 +723,28 @@ func (r *Reconciler) Update(e event.UpdateEvent) bool {
 	return r.handle(e.ObjectNew)
 }
 
+// Delete requeues a deleted LeaderWorkerSet so that unadopted Pods it leaves
+// behind, for example after a delete with --cascade=orphan, are released.
 func (r *Reconciler) Delete(event.DeleteEvent) bool {
-	return false
+	return true
 }
 
 func (r *Reconciler) handle(obj client.Object) bool {
-	return r.isManaged(context.Background(), obj)
-}
-
-func (r *Reconciler) isManaged(ctx context.Context, obj client.Object) bool {
 	lws, isLws := obj.(*leaderworkersetv1.LeaderWorkerSet)
 	if !isLws {
 		return false
 	}
 
 	log := r.logger().WithValues("leaderWorkerSet", klog.KObj(lws))
-	ctx = ctrl.LoggerInto(ctx, log)
-
-	// Handle only leaderworkerset managed by kueue.
-	suspend, err := r.integrationManager.WorkloadShouldBeSuspended(ctx, lws, r.client, r.manageJobsWithoutQueueName, r.managedJobsNamespaceSelector)
+	managed, err := r.isManaged(ctrl.LoggerInto(context.Background(), log), lws)
 	if err != nil {
 		log.Error(err, "Failed to determine if the LeaderWorkerSet should be managed by Kueue")
 	}
+	return managed
+}
 
-	return suspend
+func (r *Reconciler) isManaged(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet) (bool, error) {
+	return r.integrationManager.WorkloadShouldBeSuspended(ctx, lws, r.client, r.manageJobsWithoutQueueName, r.managedJobsNamespaceSelector)
 }
 
 // lwsWorkloadHandler watches for workload deletions and triggers reconciliation
