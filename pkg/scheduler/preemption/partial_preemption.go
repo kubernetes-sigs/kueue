@@ -233,7 +233,7 @@ func (p *partialPlan) observe(candidate *Target) *victim {
 	key := workload.Key(candidate.WorkloadInfo.Obj)
 	v, found := p.byKey[key]
 	if !found {
-		v = &victim{target: candidate, podSet: shrinkablePodSet(candidate)}
+		v = &victim{target: candidate, podSet: p.shrinkablePodSet(candidate)}
 		p.byKey[key] = v
 		p.victims = append(p.victims, v)
 	}
@@ -247,9 +247,16 @@ func (p *partialPlan) observe(candidate *Target) *victim {
 
 // shrinkablePodSet returns the PodSet of the candidate that partial preemption
 // may shrink, empty if it may not shrink the candidate.
-func shrinkablePodSet(candidate *Target) kueue.PodSetReference {
+func (p *partialPlan) shrinkablePodSet(candidate *Target) kueue.PodSetReference {
 	// Victims selected by a PreemptionConfig rule are evicted whole.
 	if candidate.Reason == kueue.ConfigurablePreemptionReason {
+		return ""
+	}
+	// A Workload that MultiKueue dispatched to a worker cluster is evicted whole: the manager
+	// cannot learn about a partial release on the worker. The manager's own copy of the Workload
+	// carries no marker until the worker reserves quota, so the ClusterQueue that dispatches it is
+	// the side that knows.
+	if cq := p.strategy.pCtx.snapshot.ClusterQueue(candidate.WorkloadInfo.ClusterQueue); cq != nil && cq.HasMultiKueueAdmissionCheck() {
 		return ""
 	}
 	podSet, _ := workload.PartialPreemptionPodSet(candidate.WorkloadInfo.Obj, candidate.WorkloadInfo.TotalRequests)
