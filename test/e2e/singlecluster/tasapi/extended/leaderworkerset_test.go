@@ -23,8 +23,10 @@ import (
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
@@ -34,6 +36,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	leaderworkersettesting "sigs.k8s.io/kueue/pkg/util/testingjobs/leaderworkerset"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/e2e"
 )
@@ -52,12 +55,18 @@ var _ = ginkgo.Describe("TopologyAwareScheduling for LeaderWorkerSet", ginkgo.La
 
 		topology = utiltestingapi.MakeDefaultThreeLevelTopology("datacenter")
 		behavioral.MustCreate(ctx, k8sClient, topology)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, topology, true)
+		})
 
 		tasFlavor = utiltestingapi.MakeResourceFlavor("tas-flavor").
 			NodeLabel(tasNodeGroupLabel, instanceType).
 			TopologyName(topology.Name).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, tasFlavor)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, tasFlavor, true)
+		})
 
 		cqBuilder := utiltestingapi.MakeClusterQueue("cluster-queue").
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-flavor").Resource(extraResource, "8").Resource(corev1.ResourceCPU, "2").Obj())
@@ -75,8 +84,6 @@ var _ = ginkgo.Describe("TopologyAwareScheduling for LeaderWorkerSet", ginkgo.La
 		gomega.Expect(behavioral.DeleteAllLeaderWorkerSetsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, tasFlavor, true)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, topology, true)
 		behavioral.ExpectAllPodsInNamespaceDeleted(ctx, k8sClient, ns)
 	})
 
@@ -766,6 +773,159 @@ var _ = ginkgo.Describe("TopologyAwareScheduling for LeaderWorkerSet", ginkgo.La
 					gomega.Expect(count).To(gomega.BeNumerically("<=", 2),
 						"block %s holds %d of the %d replica groups, exceeding the 50%% spreading allowance", block, count, replicas)
 				}
+			})
+		})
+	})
+
+	ginkgo.When("replacing a stale reservation while an admission check is pending", func() {
+		ginkgo.It("should refresh the reservation to the new required topology and admit only the replacement", func() {
+			const (
+				replicas = int32(1)
+				size     = int32(2)
+				block    = utiltesting.DefaultBlockTopologyLevel
+				rack     = utiltesting.DefaultRackTopologyLevel
+			)
+			podsTotalCount := replicas * size
+
+			ginkgo.By("Creating an admission check that stays Pending until approved by the test")
+			check := utiltestingapi.MakeAdmissionCheck("check-lws").ControllerName("example.com/test-controller").Obj()
+			behavioral.MustCreate(ctx, k8sClient, check)
+			behavioral.SetAdmissionCheckActive(ctx, k8sClient, check, metav1.ConditionTrue)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, check, true)
+			})
+
+			cq := utiltestingapi.MakeClusterQueue("cluster-queue-check").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(tasFlavor.Name).Resource(extraResource, "8").Obj()).
+				AdmissionChecks(kueue.AdmissionCheckReference(check.Name)).
+				Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+			})
+
+			lq := utiltestingapi.MakeLocalQueue("test-queue-check", ns.Name).ClusterQueue(cq.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+
+			podTemplate := func() corev1.PodTemplateSpec {
+				return corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueue.PodSetRequiredTopologyAnnotation: block,
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{
+							{
+								Name:  "c",
+								Image: e2e.GetAgnHostImage(),
+								Args:  e2e.BehaviorWaitForDeletion,
+								Resources: corev1.ResourceRequirements{
+									Limits: map[corev1.ResourceName]resource.Quantity{
+										extraResource: resource.MustParse("1"),
+									},
+									Requests: map[corev1.ResourceName]resource.Quantity{
+										extraResource: resource.MustParse("1"),
+									},
+								},
+							},
+						},
+					},
+				}
+			}
+			lws := leaderworkersettesting.MakeLeaderWorkerSet("lws", ns.Name).
+				Replicas(replicas).
+				Size(size).
+				Queue(lq.Name).
+				StartupPolicy(leaderworkersetv1.LeaderCreatedStartupPolicy).
+				WorkerTemplate(podTemplate()).
+				LeaderTemplate(podTemplate()).
+				TerminationGracePeriod(1).
+				Obj()
+			ginkgo.By("Creating a LeaderWorkerSet with block-level required topology", func() {
+				behavioral.MustCreate(ctx, k8sClient, lws)
+			})
+
+			wlKey := client.ObjectKey{Namespace: ns.Name, Name: leaderworkerset.GetWorkloadName(lws.UID, lws.Name, "0")}
+
+			var originalUID types.UID
+			ginkgo.By("Waiting for the first Workload to reserve quota at block level while the admission check stays Pending", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					wl := &kueue.Workload{}
+					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					g.Expect(workload.HasQuotaReservation(wl)).To(gomega.BeTrue())
+					g.Expect(workload.IsAdmitted(wl)).To(gomega.BeFalse())
+					g.Expect(wl.Spec.PodSets).To(gomega.HaveLen(2))
+					for i := range wl.Spec.PodSets {
+						g.Expect(wl.Spec.PodSets[i].TopologyRequest).NotTo(gomega.BeNil())
+						g.Expect(wl.Spec.PodSets[i].TopologyRequest.Required).To(gomega.Equal(new(block)))
+					}
+					originalUID = wl.UID
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+				behavioral.ExpectAdmissionCheckState(ctx, k8sClient, wlKey, check.Name, kueue.CheckStatePending)
+			})
+
+			ginkgo.By("Changing the required topology from block to rack", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					lwsToUpdate := &leaderworkersetv1.LeaderWorkerSet{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), lwsToUpdate)).To(gomega.Succeed())
+					lwsToUpdate.Spec.LeaderWorkerTemplate.LeaderTemplate.Annotations[kueue.PodSetRequiredTopologyAnnotation] = rack
+					lwsToUpdate.Spec.LeaderWorkerTemplate.WorkerTemplate.Annotations[kueue.PodSetRequiredTopologyAnnotation] = rack
+					g.Expect(k8sClient.Update(ctx, lwsToUpdate)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Waiting for the replacement Workload to reserve quota at rack level", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					wl := &kueue.Workload{}
+					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					g.Expect(wl.UID).NotTo(gomega.Equal(originalUID))
+					g.Expect(workload.HasQuotaReservation(wl)).To(gomega.BeTrue())
+					g.Expect(workload.IsAdmitted(wl)).To(gomega.BeFalse())
+					g.Expect(wl.Spec.PodSets).To(gomega.HaveLen(2))
+					for i := range wl.Spec.PodSets {
+						g.Expect(wl.Spec.PodSets[i].TopologyRequest).NotTo(gomega.BeNil())
+						g.Expect(wl.Spec.PodSets[i].TopologyRequest.Required).To(gomega.Equal(new(rack)))
+					}
+				}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
+				behavioral.ExpectAdmissionCheckState(ctx, k8sClient, wlKey, check.Name, kueue.CheckStatePending)
+			})
+
+			ginkgo.By("Approving the admission check only on the replacement Workload", func() {
+				updatedWl := &kueue.Workload{}
+				gomega.Expect(k8sClient.Get(ctx, wlKey, updatedWl)).To(gomega.Succeed())
+				gomega.Expect(updatedWl.UID).NotTo(gomega.Equal(originalUID))
+				behavioral.SetWorkloadsAdmissionCheck(ctx, k8sClient, updatedWl, kueue.AdmissionCheckReference(check.Name), kueue.CheckStateReady, false)
+			})
+
+			ginkgo.By("Waiting for the group to become ready", func() {
+				createdLeaderWorkerSet := &leaderworkersetv1.LeaderWorkerSet{}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), createdLeaderWorkerSet)).To(gomega.Succeed())
+					g.Expect(createdLeaderWorkerSet.Status.ReadyReplicas).To(gomega.Equal(replicas))
+					g.Expect(createdLeaderWorkerSet.Status.Conditions).To(utiltesting.HaveConditionStatusTrueAndReason("Available", "AllGroupsReady"))
+				}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			pods := &corev1.PodList{}
+			ginkgo.By("ensure all pods are scheduled", func() {
+				listOpts := &client.ListOptions{
+					FieldSelector: fields.OneTermNotEqualSelector("spec.nodeName", ""),
+				}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name), listOpts)).To(gomega.Succeed())
+					g.Expect(pods.Items).Should(gomega.HaveLen(int(podsTotalCount)))
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("verifying the leader and the worker share a rack but run on different nodes", func() {
+				gomega.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				gomega.Expect(pods.Items).Should(gomega.HaveLen(int(podsTotalCount)))
+				nodeNames := make([]string, 0, len(pods.Items))
+				for _, pod := range pods.Items {
+					gomega.Expect(pod.Spec.NodeName).NotTo(gomega.BeEmpty())
+					nodeNames = append(nodeNames, pod.Spec.NodeName)
+				}
+				e2e.ExpectSameTopologyDomain(ctx, k8sClient, rack, nodeNames...)
+				gomega.Expect(nodeNames[0]).NotTo(gomega.Equal(nodeNames[1]))
 			})
 		})
 	})

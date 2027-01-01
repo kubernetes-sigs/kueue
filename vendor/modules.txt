@@ -1985,6 +1985,8 @@ sigs.k8s.io/lws/api/disaggregatedset/scheme
 sigs.k8s.io/lws/api/disaggregatedset/v1
 sigs.k8s.io/lws/api/leaderworkerset/scheme
 sigs.k8s.io/lws/api/leaderworkerset/v1
+sigs.k8s.io/lws/pkg/utils
+sigs.k8s.io/lws/pkg/utils/revision
 # sigs.k8s.io/randfill v1.0.0
 ## explicit; go 1.18
 sigs.k8s.io/randfill

@@ -129,6 +129,12 @@ rules:
 - apiGroups:
   - apps
   resources:
+  - controllerrevisions
+  verbs:
+  - list
+- apiGroups:
+  - apps
+  resources:
   - deployments
   - replicasets
   - statefulsets

@@ -17,15 +17,19 @@ limitations under the License.
 package leaderworkerset
 
 import (
+	"context"
 	"fmt"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	revisionutils "sigs.k8s.io/lws/pkg/utils/revision"
 
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -33,6 +37,14 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingjobs "sigs.k8s.io/kueue/pkg/util/testingjobs"
 )
+
+// MakeControllerRevision records the template snapshot referenced by a leader Pod.
+func MakeControllerRevision(ctx context.Context, c client.Client, lws *leaderworkersetv1.LeaderWorkerSet, key string) (*appsv1.ControllerRevision, error) {
+	// NewRevision uses the parent's Kind for the owner reference.
+	snapshot := lws.DeepCopy()
+	snapshot.Kind = "LeaderWorkerSet"
+	return revisionutils.NewRevision(ctx, c, snapshot, key)
+}
 
 // LeaderWorkerSetWrapper wraps a LeaderWorkerSet.
 type LeaderWorkerSetWrapper struct {
@@ -75,6 +87,23 @@ func (w *LeaderWorkerSetWrapper) OwnerReferenceWithUID(ownerName string, ownerGV
 // Obj returns the inner LeaderWorkerSet.
 func (w *LeaderWorkerSetWrapper) Obj() *leaderworkersetv1.LeaderWorkerSet {
 	return &w.LeaderWorkerSet
+}
+
+// Clone returns a deep copy of the LeaderWorkerSetWrapper.
+func (w *LeaderWorkerSetWrapper) Clone() *LeaderWorkerSetWrapper {
+	return &LeaderWorkerSetWrapper{LeaderWorkerSet: *w.Obj().DeepCopy()}
+}
+
+// Generation sets the generation of the LeaderWorkerSet.
+func (w *LeaderWorkerSetWrapper) Generation(generation int64) *LeaderWorkerSetWrapper {
+	w.ObjectMeta.Generation = generation
+	return w
+}
+
+// ObservedGeneration sets the generation observed by the LeaderWorkerSet controller.
+func (w *LeaderWorkerSetWrapper) ObservedGeneration(generation int64) *LeaderWorkerSetWrapper {
+	w.Status.ObservedGeneration = generation
+	return w
 }
 
 // Label sets the label of the LeaderWorkerSet
