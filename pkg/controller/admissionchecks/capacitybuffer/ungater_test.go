@@ -17,15 +17,19 @@ limitations under the License.
 package capacitybuffer
 
 import (
+	"context"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 )
@@ -33,26 +37,48 @@ import (
 func TestUngater(t *testing.T) {
 	const otherGate = "example.com/other"
 	cases := map[string]struct {
-		pod       *corev1.Pod
-		wantGates []corev1.PodSchedulingGate
+		pod         *corev1.Pod
+		wantGates   []corev1.PodSchedulingGate
+		wantPatched bool
 	}{
 		"removes only the CapacityBuffer gate": {
-			pod:       testingpod.MakePod("pod", testNamespace).Gate(otherGate, kueuealpha.CapacityBufferSchedulingGate).Obj(),
-			wantGates: []corev1.PodSchedulingGate{{Name: otherGate}},
+			pod:         testingpod.MakePod("pod", testNamespace).Gate(otherGate, kueuealpha.CapacityBufferSchedulingGate).Obj(),
+			wantGates:   []corev1.PodSchedulingGate{{Name: otherGate}},
+			wantPatched: true,
 		},
 		"keeps a Pod without the CapacityBuffer gate": {
 			pod:       testingpod.MakePod("pod", testNamespace).Gate(otherGate).Obj(),
 			wantGates: []corev1.PodSchedulingGate{{Name: otherGate}},
 		},
+		"removes the gate from a Pod created from a Pod template that Kueue gated": {
+			pod: testingpod.MakePod("pod", testNamespace).
+				Annotation(kueue.WorkloadAnnotation, "wl").
+				Annotation(kueuealpha.CapacityBufferGatedAnnotation, "true").
+				Label(constants.PodSetLabel, "main").
+				Gate(kueuealpha.CapacityBufferSchedulingGate).
+				Obj(),
+			wantPatched: true,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
-			k8sClient := fake.NewClientBuilder().WithScheme(newScheme()).WithObjects(tc.pod).Build()
+			var patched bool
+			k8sClient := fake.NewClientBuilder().WithScheme(newScheme()).WithObjects(tc.pod).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						patched = true
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				}).
+				Build()
 			ungater := NewUngater(k8sClient, nil)
 
 			if _, err := ungater.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tc.pod)}); err != nil {
 				t.Fatalf("Unexpected reconcile error: %v", err)
+			}
+			if patched != tc.wantPatched {
+				t.Errorf("Patched the Pod: %t, want %t", patched, tc.wantPatched)
 			}
 			got := &corev1.Pod{}
 			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(tc.pod), got); err != nil {

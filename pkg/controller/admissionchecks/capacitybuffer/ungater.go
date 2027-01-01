@@ -33,8 +33,9 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 )
 
-// Ungater removes CapacityBufferSchedulingGate from Pods when the CapacityBuffer API is
-// not served, so the CapacityBuffer controller cannot run to ungate them.
+// Ungater removes CapacityBufferSchedulingGate from Pods when the CapacityBuffer
+// controller does not run to ungate them, that is, when the CapacityBufferACC
+// feature gate is disabled or the CapacityBuffer API is not served.
 type Ungater struct {
 	client      client.Client
 	roleTracker *roletracker.RoleTracker

@@ -97,14 +97,8 @@ func managerSetup(ctx context.Context, mgr manager.Manager) {
 	)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "controller", failedCtrl)
 
-	err = capacitybuffer.SetupIndexer(ctx, mgr.GetFieldIndexer())
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-	reconciler, err := capacitybuffer.NewController(
-		mgr.GetClient(),
-		mgr.GetEventRecorder("kueue-capacity-buffer-controller"), nil)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-	err = reconciler.SetupWithManager(mgr)
+	// The specs enable the CapacityBufferACC feature gate, and the suite serves the
+	// CapacityBuffer API, so this sets up the CapacityBuffer controller as Kueue does.
+	err = capacitybuffer.SetupControllers(ctx, mgr, nil)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 }
