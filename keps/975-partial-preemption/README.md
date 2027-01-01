@@ -491,6 +491,11 @@ count for simulation. With `waitForPodsReady` enabled, a Workload that has not y
 is evicted whole rather than shrunk. In Alpha, a Workload with the
 `kueue.x-k8s.io/multikueue-origin` label, which MultiKueue dispatched to a worker cluster, is evicted
 whole.
+A Workload that is not admitted, for example while its AdmissionChecks are pending, is evicted whole,
+because only an admitted Workload releases quota.
+This includes the new slice of an elastic Job that is scaling up, while the new slice waits for an AdmissionCheck.
+Kueue finishes the old slice when the new slice reserves quota, so whole eviction stops the Pods that the old slice started.
+Without partial preemption, Kueue also evicts this Workload whole.
 
 #### Candidate ordering
 
