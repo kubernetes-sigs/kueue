@@ -2964,12 +2964,15 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 		},
-		"when booking expires after a long time in Pending, the retry backoff counts from the expiration": {
+		"when booking expires after a long time in Ready, the retry backoff counts from the expiration": {
 			workload: baseWorkload.Clone().
 				AdmissionChecks(kueue.AdmissionCheckState{
 					Name:               "check1",
-					State:              kueue.CheckStatePending,
+					State:              kueue.CheckStateReady,
 					LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
+				}, kueue.AdmissionCheckState{
+					Name:  "not-provisioning",
+					State: kueue.CheckStatePending,
 				}).
 				Obj(),
 			checks:  []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
@@ -2987,6 +2990,9 @@ func TestReconcile(t *testing.T) {
 						LastTransitionTime:  metav1.NewTime(now),
 						Message:             "Retrying after booking expired: By test",
 						RequeueAfterSeconds: new(backoffBaseSeconds),
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
 					}).
 					Obj(),
 			},
@@ -2996,7 +3002,7 @@ func TestReconcile(t *testing.T) {
 					Key:       client.ObjectKeyFromObject(baseWorkload),
 					EventType: corev1.EventTypeNormal,
 					Reason:    "UpdatedAdmissionCheck",
-					Message:   `Admission check check1 updated state from Pending to Retry with message: Retrying after booking expired: By test`,
+					Message:   `Admission check check1 updated state from Ready to Retry with message: Retrying after booking expired: By test`,
 				},
 			},
 		},
