@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"strconv"
 	"sync"
 	"testing"
@@ -6587,6 +6588,7 @@ func TestScheduleForTAS(t *testing.T) {
 			},
 		},
 	}
+	maps.Copy(cases, unmanagedPodPreemptionCases())
 	runScheduleForTASCases(t, queues, now, cases)
 }
 

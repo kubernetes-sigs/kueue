@@ -22,6 +22,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
+	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 )
 
 type TopologyDomainID string
@@ -103,6 +105,17 @@ func IsTAS(pod *corev1.Pod) bool {
 		return true
 	}
 	return false
+}
+
+// IsUnmanagedTASPod reports whether an annotated Pod is outside Kueue management
+// and can be considered for the TAS preemption simulation.
+func IsUnmanagedTASPod(pod *corev1.Pod) bool {
+	return pod.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation] == "true" &&
+		pod.Annotations[kueue.WorkloadAnnotation] == "" &&
+		pod.Annotations[kueue.WorkloadSliceNameAnnotation] == "" &&
+		pod.Labels[controllerconstants.QueueLabel] == "" &&
+		pod.Labels[constants.ManagedByKueueLabelKey] != constants.ManagedByKueueLabelValue &&
+		pod.Annotations[corev1.MirrorPodAnnotationKey] == ""
 }
 
 func IsExplicitTAS(annots map[string]string) bool {
