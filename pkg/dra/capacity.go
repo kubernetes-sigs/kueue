@@ -19,6 +19,7 @@ package dra
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -167,7 +168,7 @@ func processCapacityCharge(
 		// Resolve the explicit capacity request from the claim, if any.
 		var explicitRequest *resource.Quantity
 		if exactly.Capacity != nil {
-			if reqVal, ok := exactly.Capacity.Requests[capCfg.resourceName]; ok {
+			if reqVal, ok := lookupCapacity(exactly.Capacity.Requests, capCfg.resourceName, capCfg.driver); ok {
 				explicitRequest = &reqVal
 			}
 		}
@@ -204,7 +205,7 @@ func computeCapacityCharge(
 
 	for i := range matched {
 		dev := &matched[i]
-		capDim, ok := dev.Capacity[capCfg.resourceName]
+		capDim, ok := lookupCapacity(dev.Capacity, capCfg.resourceName, capCfg.driver)
 		if !ok {
 			log.V(5).Info("Device has no capacity dimension, skipping",
 				"device", dev.Name, "dimension", capCfg.resourceName)
@@ -248,6 +249,20 @@ func computeCapacityCharge(
 		}
 	}
 	return result, nil
+}
+
+// lookupCapacity finds name in capacities. A name without a domain is in the driver's
+// domain, so "memory" and "<driver>/memory" are the same capacity.
+func lookupCapacity[V any](capacities map[resourcev1.QualifiedName]V, name resourcev1.QualifiedName, driver string) (V, bool) {
+	if v, ok := capacities[name]; ok {
+		return v, true
+	}
+	other := resourcev1.QualifiedName(driver) + "/" + name
+	if id, ok := strings.CutPrefix(string(name), driver+"/"); ok {
+		other = resourcev1.QualifiedName(id)
+	}
+	v, ok := capacities[other]
+	return v, ok
 }
 
 // chargeForDevice determines the base charge for a single device and rounds
