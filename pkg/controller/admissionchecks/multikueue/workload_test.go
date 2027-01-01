@@ -103,6 +103,57 @@ func TestWlReconcile(t *testing.T) {
 		})
 	baseJobBuilder := testingjob.MakeJob("job1", TestNamespace).Suspend(false)
 	baseJobManagedByKueueBuilder := baseJobBuilder.Clone().ManagedBy(kueue.MultiKueueControllerName)
+	partialScaleUpGates := func(enabled bool) map[featuregate.Feature]bool {
+		return map[featuregate.Feature]bool{
+			features.ElasticJobsViaWorkloadSlices:                          true,
+			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: enabled,
+		}
+	}
+	makeElasticAdmission := func(count int32, cpu string) *kueue.Admission {
+		return utiltestingapi.MakeAdmission("q1").PodSets(
+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Flavor(corev1.ResourceCPU, "default").
+				ResourceUsage(corev1.ResourceCPU, cpu).
+				Count(count).
+				Obj(),
+		).Obj()
+	}
+	makeElasticManagerWL := func(specCount, minCount, granted int32, cpu string, ready bool) *utiltestingapi.WorkloadWrapper {
+		b := baseWorkloadBuilder.Clone().
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, int(specCount)).SetMinimumCount(minCount).Obj()).
+			ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+			ReserveQuotaAt(makeElasticAdmission(granted, cpu), now)
+		if ready {
+			return b.AdmissionCheck(kueue.AdmissionCheckState{
+				Name:    "ac1",
+				State:   kueue.CheckStateReady,
+				Message: `The workload was admitted on "worker1"`,
+			}).ClusterName("worker1")
+		}
+		return b.AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending})
+	}
+	makeElasticWorkerWL := func(specCount, minCount int32, admitted bool, granted int32, cpu string) *utiltestingapi.WorkloadWrapper {
+		b := baseWorkloadBuilder.Clone().
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, int(specCount)).SetMinimumCount(minCount).Obj()).
+			Label(kueue.MultiKueueOriginLabel, defaultOrigin)
+		if !admitted {
+			return b.PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate})
+		}
+		return b.ReserveQuotaAt(makeElasticAdmission(granted, cpu), now).
+			Condition(metav1.Condition{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted"})
+	}
+	worker1SyncedJob := *baseJobBuilder.Clone().
+		PrebuiltWorkloadAnnotation("wl1").
+		Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+		Obj()
+	worker1AdmittedEvent := utiltesting.EventRecord{
+		Key:       client.ObjectKeyFromObject(baseWorkloadBuilder.DeepCopy()),
+		EventType: "Normal",
+		Reason:    "MultiKueue",
+		Message:   `The workload was admitted on "worker1"`,
+	}
 
 	cases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
@@ -4401,513 +4452,89 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"partial scale-up bounds cloned remote workload podset count by manager grant": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
-				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-			},
-			reconcileFor: "wl1",
-			managersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Obj(),
-			},
-			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantManagersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					NominatedClusterNames("worker1").
-					Obj(),
-			},
-			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantWorker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
-					Obj(),
-			},
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).NominatedClusterNames("worker1").Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(2, 1, false, 0, "").Obj()},
 		},
 		"partial scale-up keeps bounded remote workload in sync without deleting it": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
-				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-			},
-			reconcileFor: "wl1",
-			managersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Obj(),
-			},
-			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			worker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
-			wantManagersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{
-						Name:    "ac1",
-						State:   kueue.CheckStateReady,
-						Message: `The workload was admitted on "worker1"`,
-					}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					ClusterName("worker1").
-					Obj(),
-			},
-			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantWorker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
-			wantWorker1Jobs: []batchv1.Job{
-				*baseJobBuilder.Clone().
-					PrebuiltWorkloadAnnotation("wl1").
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Obj(),
-			},
-			wantEvents: []utiltesting.EventRecord{
-				{
-					Key:       client.ObjectKeyFromObject(baseWorkloadBuilder.DeepCopy()),
-					EventType: "Normal",
-					Reason:    "MultiKueue",
-					Message:   `The workload was admitted on "worker1"`,
-				},
-			},
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(2, 1, true, 2, "500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", true).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(2, 1, true, 2, "500m").Obj()},
+			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
+			wantEvents:            []utiltesting.EventRecord{worker1AdmittedEvent},
 		},
 		"partial scale-up caps cloned remote workload minCount when manager grant is lower": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
-				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-			},
-			reconcileFor: "wl1",
-			managersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(4).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Obj(),
-			},
-			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantManagersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(4).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					NominatedClusterNames("worker1").
-					Obj(),
-			},
-			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantWorker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).SetMinimumCount(2).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
-					Obj(),
-			},
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 4, 2, "500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 4, 2, "500m", false).NominatedClusterNames("worker1").Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(2, 2, false, 0, "").Obj()},
 		},
 		"partial scale-up gate off preserves unclipped cloned remote workload count": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
-				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
-			},
-			reconcileFor: "wl1",
-			managersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Obj(),
-			},
-			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantManagersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					NominatedClusterNames("worker1").
-					Obj(),
-			},
-			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantWorker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
-					Obj(),
-			},
+			featureGates:          partialScaleUpGates(false),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).NominatedClusterNames("worker1").Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(6, 1, false, 0, "").Obj()},
 		},
 		"partial scale-up reconciles smaller remote grant and scales manager resource usage": {
 			compareAdmission: true,
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
-				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-			},
-			reconcileFor: "wl1",
+			featureGates:     partialScaleUpGates(true),
+			reconcileFor:     "wl1",
 			managersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "1500m").
-							Count(6).
-							Obj(),
-					).Obj(), now).
+				*makeElasticManagerWL(6, 1, 6, "1500m", false).
 					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).
 					Obj(),
 			},
-			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			worker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
+			managersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
 			wantManagersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{
-						Name:    "ac1",
-						State:   kueue.CheckStateReady,
-						Message: `The workload was admitted on "worker1"`,
-					}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
+				*makeElasticManagerWL(6, 1, 2, "500m", true).
 					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).
-					ClusterName("worker1").
 					Obj(),
 			},
-			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantWorker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
-			wantWorker1Jobs: []batchv1.Job{
-				*baseJobBuilder.Clone().
-					PrebuiltWorkloadAnnotation("wl1").
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Obj(),
-			},
-			wantEvents: []utiltesting.EventRecord{
-				{
-					Key:       client.ObjectKeyFromObject(baseWorkloadBuilder.DeepCopy()),
-					EventType: "Normal",
-					Reason:    "MultiKueue",
-					Message:   `The workload was admitted on "worker1"`,
-				},
-			},
+			wantManagersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantWorker1Jobs:      []batchv1.Job{worker1SyncedJob},
+			wantEvents:           []utiltesting.EventRecord{worker1AdmittedEvent},
 		},
 		"partial scale-up recovers already-ready workload with smaller remote grant": {
-			compareAdmission: true,
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
-				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-			},
-			reconcileFor: "wl1",
-			managersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{
-						Name:    "ac1",
-						State:   kueue.CheckStateReady,
-						Message: `The workload was admitted on "worker1"`,
-					}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "1500m").
-							Count(6).
-							Obj(),
-					).Obj(), now).
-					ClusterName("worker1").
-					Obj(),
-			},
-			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			worker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
-			wantManagersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{
-						Name:    "ac1",
-						State:   kueue.CheckStateReady,
-						Message: `The workload was admitted on "worker1"`,
-					}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					ClusterName("worker1").
-					Obj(),
-			},
-			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantWorker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
-			wantWorker1Jobs: []batchv1.Job{
-				*baseJobBuilder.Clone().
-					PrebuiltWorkloadAnnotation("wl1").
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Obj(),
-			},
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 1, 6, "1500m", true).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", true).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
 		},
 		"partial scale-up deactivates oversized remote workload without releasing manager quota": {
-			compareAdmission: true,
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
-				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-			},
-			reconcileFor: "wl1",
-			managersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Obj(),
-			},
-			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			worker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "1500m").
-							Count(6).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
-			wantManagersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Obj(),
-			},
-			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 6, "1500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
 			wantWorker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "1500m").
-							Count(6).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
+				*makeElasticWorkerWL(6, 1, true, 6, "1500m").
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadDeactivationTarget,
 						Status:  metav1.ConditionTrue,
@@ -4918,289 +4545,41 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"partial scale-up gate off does not reconcile smaller remote grant": {
-			compareAdmission: true,
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
-				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
-			},
-			reconcileFor: "wl1",
-			managersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "1500m").
-							Count(6).
-							Obj(),
-					).Obj(), now).
-					Obj(),
-			},
-			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			worker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
-			wantManagersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{
-						Name:    "ac1",
-						State:   kueue.CheckStateReady,
-						Message: `The workload was admitted on "worker1"`,
-					}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "1500m").
-							Count(6).
-							Obj(),
-					).Obj(), now).
-					ClusterName("worker1").
-					Obj(),
-			},
-			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantWorker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
-			wantWorker1Jobs: []batchv1.Job{
-				*baseJobBuilder.Clone().
-					PrebuiltWorkloadAnnotation("wl1").
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Obj(),
-			},
-			wantEvents: []utiltesting.EventRecord{
-				{
-					Key:       client.ObjectKeyFromObject(baseWorkloadBuilder.DeepCopy()),
-					EventType: "Normal",
-					Reason:    "MultiKueue",
-					Message:   `The workload was admitted on "worker1"`,
-				},
-			},
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(false),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 1, 6, "1500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 1, 6, "1500m", true).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
+			wantEvents:            []utiltesting.EventRecord{worker1AdmittedEvent},
 		},
 		"partial scale-up preserves in-place elastic scale-down without deactivating remote": {
-			compareAdmission: true,
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
-				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-			},
-			reconcileFor: "wl1",
-			managersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{
-						Name:    "ac1",
-						State:   kueue.CheckStateReady,
-						Message: `The workload was admitted on "worker1"`,
-					}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "1500m").
-							Count(6).
-							Obj(),
-					).Obj(), now).
-					ClusterName("worker1").
-					Obj(),
-			},
-			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			worker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "1500m").
-							Count(6).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
-			wantManagersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{
-						Name:    "ac1",
-						State:   kueue.CheckStateReady,
-						Message: `The workload was admitted on "worker1"`,
-					}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "750m").
-							Count(3).
-							Obj(),
-					).Obj(), now).
-					ClusterName("worker1").
-					Obj(),
-			},
-			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantWorker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "1500m").
-							Count(6).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
-			wantWorker1Jobs: []batchv1.Job{
-				*baseJobBuilder.Clone().
-					PrebuiltWorkloadAnnotation("wl1").
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Obj(),
-			},
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(3, 1, 6, "1500m", true).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 6, "1500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(3, 1, 3, "750m", true).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(3, 1, true, 6, "1500m").Obj()},
+			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
 		},
 		"partial scale-up scales resource usage from stored assignment count when spec was scaled down": {
-			compareAdmission: true,
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
-				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-			},
-			reconcileFor: "wl1",
-			managersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{
-						Name:    "ac1",
-						State:   kueue.CheckStateReady,
-						Message: `The workload was admitted on "worker1"`,
-					}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "1500m").
-							Count(6).
-							Obj(),
-					).Obj(), now).
-					ClusterName("worker1").
-					Obj(),
-			},
-			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			worker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
-			wantManagersWorkloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
-					AdmissionCheck(kueue.AdmissionCheckState{
-						Name:    "ac1",
-						State:   kueue.CheckStateReady,
-						Message: `The workload was admitted on "worker1"`,
-					}).
-					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					ClusterName("worker1").
-					Obj(),
-			},
-			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantWorker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
-						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Flavor(corev1.ResourceCPU, "default").
-							ResourceUsage(corev1.ResourceCPU, "500m").
-							Count(2).
-							Obj(),
-					).Obj(), now).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Obj(),
-			},
-			wantWorker1Jobs: []batchv1.Job{
-				*baseJobBuilder.Clone().
-					PrebuiltWorkloadAnnotation("wl1").
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Obj(),
-			},
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(3, 1, 6, "1500m", true).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(3, 1, true, 2, "500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(3, 1, 2, "500m", true).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(3, 1, true, 2, "500m").Obj()},
+			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
 		},
 	}
 
