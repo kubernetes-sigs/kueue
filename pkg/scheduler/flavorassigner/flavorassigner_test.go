@@ -5424,7 +5424,6 @@ func TestAssignFlavors(t *testing.T) {
 		},
 		"IgnoreUndeclared, head with only undeclared cpu comes first": {
 			quotaCheckStrategy: configapi.QuotaCheckIgnoreUndeclared,
-			featureGates:       map[featuregate.Feature]bool{features.QuotaCheckStrategy: true},
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj(),
 				*utiltestingapi.MakePodSet("workers", 3).Request("example.com/gpu", "4").Obj(),
@@ -5455,7 +5454,6 @@ func TestAssignFlavors(t *testing.T) {
 		},
 		"IgnoreUndeclared, head with only undeclared cpu comes first, workers exceed quota": {
 			quotaCheckStrategy: configapi.QuotaCheckIgnoreUndeclared,
-			featureGates:       map[featuregate.Feature]bool{features.QuotaCheckStrategy: true},
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj(),
 				*utiltestingapi.MakePodSet("workers", 3).Request("example.com/gpu", "4").Obj(),
@@ -5493,7 +5491,6 @@ func TestAssignFlavors(t *testing.T) {
 		},
 		"IgnoreUndeclared, head with undeclared cpu and gpu over quota comes first": {
 			quotaCheckStrategy: configapi.QuotaCheckIgnoreUndeclared,
-			featureGates:       map[featuregate.Feature]bool{features.QuotaCheckStrategy: true},
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("head", 1).
 					Request(corev1.ResourceCPU, "1").
@@ -5531,7 +5528,6 @@ func TestAssignFlavors(t *testing.T) {
 		},
 		"IgnoreUndeclared, head with only undeclared cpu comes last": {
 			quotaCheckStrategy: configapi.QuotaCheckIgnoreUndeclared,
-			featureGates:       map[featuregate.Feature]bool{features.QuotaCheckStrategy: true},
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("workers", 3).Request("example.com/gpu", "4").Obj(),
 				*utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj(),
@@ -5562,7 +5558,6 @@ func TestAssignFlavors(t *testing.T) {
 		},
 		"BlockUndeclared, head with only a zero-quantity undeclared resource comes first": {
 			quotaCheckStrategy: configapi.QuotaCheckBlockUndeclared,
-			featureGates:       map[featuregate.Feature]bool{features.QuotaCheckStrategy: true},
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("head", 1).Request("example.com/other", "0").Obj(),
 				*utiltestingapi.MakePodSet("workers", 3).Request("example.com/gpu", "4").Obj(),
@@ -8062,7 +8057,6 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 		wantPodSetFlavors map[kueue.PodSetReference]ResourceAssignment
 		wantPodSets       []kueue.PodSetReference
 		wantCounts        map[kueue.PodSetReference]int32
-		featureGates      map[featuregate.Feature]bool
 		// quotaCheckStrategy defaults to BlockUndeclared when empty.
 		quotaCheckStrategy configapi.QuotaCheckStrategy
 	}{
@@ -8120,7 +8114,6 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 		},
 		"IgnoreUndeclared, leader with only an undeclared request infers the group's TAS flavor": {
 			quotaCheckStrategy: configapi.QuotaCheckIgnoreUndeclared,
-			featureGates:       map[featuregate.Feature]bool{features.QuotaCheckStrategy: true},
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("leader", 1).
 					Request("example.com/gpu-b", "1").
@@ -8146,7 +8139,6 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 		},
 		"second pass: a PodSet keeps its flavor when the ClusterQueue no longer declares its resource": {
 			quotaCheckStrategy: configapi.QuotaCheckIgnoreUndeclared,
-			featureGates:       map[featuregate.Feature]bool{features.QuotaCheckStrategy: true},
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").
 					RequiredTopologyRequest(corev1.LabelHostname).Obj(),
@@ -8470,9 +8462,6 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
-			for fg, val := range tc.featureGates {
-				features.SetFeatureGateDuringTest(t, fg, val)
-			}
 
 			wl := &kueue.Workload{Spec: kueue.WorkloadSpec{PodSets: tc.wlPods}}
 			if tc.admission != nil {
