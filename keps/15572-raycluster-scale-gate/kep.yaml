@@ -1,0 +1,29 @@
+
+title: Fast Fallback for RayCluster Worker Groups on Quota Exhaustion
+
+kep-number: 15572
+
+authors:
+  - "@NasitSony"
+
+status: provisional
+
+creation-date: 2026-12-31
+
+reviewers:
+  - TBD
+
+approvers:
+  - TBD
+
+see-also:
+  - "/keps/77-dynamically-sized-jobs"
+  - "/keps/420-partial-admission"
+  - "/keps/12100-partial-scaleup-for-elasticjob"
+
+stage: alpha
+
+feature-gates:
+  - name: RayClusterQuotaScaleGate
+
+disable-supported: true
