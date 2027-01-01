@@ -77,6 +77,10 @@ func TestFromAssignment(t *testing.T) {
 	sharedFlavorB := utiltestingapi.MakeResourceFlavor("shared-b").
 		NodeLabel("topology.kubernetes.io/zone", "zone-a").
 		Obj()
+	tasFlavor := utiltestingapi.MakeResourceFlavor("tas-flavor").
+		NodeLabel("tl1", "tv1").
+		TopologyName("default").
+		Obj()
 
 	cases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
@@ -296,6 +300,63 @@ func TestFromAssignment(t *testing.T) {
 			wantInfo: PodSetInfo{
 				Name:  "name",
 				Count: 4,
+				NodeSelector: map[string]string{
+					"f1l1": "f1v1",
+					"f1l2": "f1v2",
+				},
+				Tolerations: []corev1.Toleration{*toleration1.DeepCopy(), *toleration2.DeepCopy()},
+			},
+		},
+		"zero count on a topology flavor; ElasticJobsViaWorkloadSlicesWithTAS enabled - scheduling gate added": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: true},
+			assignment: &kueue.PodSetAssignment{
+				Name: "name",
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: kueue.ResourceFlavorReference(tasFlavor.Name),
+				},
+				Count: new(int32(0)),
+			},
+			flavors: []kueue.ResourceFlavor{*tasFlavor.DeepCopy()},
+			wantInfo: PodSetInfo{
+				Name: "name",
+				Annotations: map[string]string{
+					kueue.PodSetUnconstrainedTopologyAnnotation: "true",
+				},
+				NodeSelector: map[string]string{"tl1": "tv1"},
+				SchedulingGates: []corev1.PodSchedulingGate{
+					{
+						Name: kueue.TopologySchedulingGate,
+					},
+				},
+			},
+		},
+		"zero count on a topology flavor; ElasticJobsViaWorkloadSlicesWithTAS disabled - no scheduling gate added": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: false},
+			assignment: &kueue.PodSetAssignment{
+				Name: "name",
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: kueue.ResourceFlavorReference(tasFlavor.Name),
+				},
+				Count: new(int32(0)),
+			},
+			flavors: []kueue.ResourceFlavor{*tasFlavor.DeepCopy()},
+			wantInfo: PodSetInfo{
+				Name:         "name",
+				NodeSelector: map[string]string{"tl1": "tv1"},
+			},
+		},
+		"zero count on a flavor without topology; ElasticJobsViaWorkloadSlicesWithTAS enabled - no scheduling gate added": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: true},
+			assignment: &kueue.PodSetAssignment{
+				Name: "name",
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: kueue.ResourceFlavorReference(flavor1.Name),
+				},
+				Count: new(int32(0)),
+			},
+			flavors: []kueue.ResourceFlavor{*flavor1.DeepCopy()},
+			wantInfo: PodSetInfo{
+				Name: "name",
 				NodeSelector: map[string]string{
 					"f1l1": "f1v1",
 					"f1l2": "f1v2",
