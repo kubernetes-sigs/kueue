@@ -37,8 +37,11 @@ type ResourceGroupApplyConfiguration struct {
 	// cpus).
 	// Each flavor MUST list all the resources listed for this group in the same
 	// order as the .resources field.
-	// The list cannot be empty and it can contain up to 64 flavors, with a max of
-	// 256 total flavors across all resource groups in the ClusterQueue.
+	// The list can be empty. When used in a ClusterQueue, an empty list marks the
+	// ClusterQueue inactive (Active condition set to False, including the
+	// EmptyResourceGroup reason).
+	// It can contain up to 64 flavors, with a max of 256 total flavors across all
+	// resource groups in the ClusterQueue.
 	Flavors []FlavorQuotasApplyConfiguration `json:"flavors,omitempty"`
 }
 
