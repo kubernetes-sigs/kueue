@@ -19,3 +19,9 @@ package constants
 // FrameworkName lives here so the pod integration can recognize Deployment-owned
 // Pods without importing the deployment package and creating an import cycle.
 const FrameworkName = "deployment"
+
+// ReplicaSetControllerUIDIndexKey is the field index key under which the pod
+// integration indexes ReplicaSets by the UID of their controlling owner. The
+// pod controller and the Deployment drift reconciler use it to scope ReplicaSet
+// and pod listings to one Deployment.
+const ReplicaSetControllerUIDIndexKey = "metadata.controllerOwnerUID"

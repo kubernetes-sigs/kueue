@@ -17,7 +17,9 @@ limitations under the License.
 package pod
 
 import (
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -37,4 +39,19 @@ func IndexPodGroupName(o client.Object) []string {
 		return []string{groupName}
 	}
 	return nil
+}
+
+// IndexReplicaSetControllerUID indexes ReplicaSets by the UID of their
+// controlling owner, so the ReplicaSets of one Deployment can be listed with
+// a field selector instead of scanning the namespace.
+func IndexReplicaSetControllerUID(o client.Object) []string {
+	rs, ok := o.(*appsv1.ReplicaSet)
+	if !ok {
+		return nil
+	}
+	owner := metav1.GetControllerOf(rs)
+	if owner == nil {
+		return nil
+	}
+	return []string{string(owner.UID)}
 }
