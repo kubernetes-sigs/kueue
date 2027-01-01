@@ -1073,13 +1073,20 @@ func Test_multiKueueAdapter_ResetLocalStatus(t *testing.T) {
 
 	cases := map[string]struct {
 		localJob    *batchv1.Job
+		expectedUID types.UID
 		wantJob     *batchv1.Job
 		wantPatches int
 	}{
 		"Job with a status copied from the remote Job": {
-			localJob:    baseJob.Clone().Suspend(true).StartTime(startTime).Active(1).Ready(1).Failed(2).Terminating(1).Obj(),
-			wantJob:     baseJob.Clone().Suspend(true).StartTime(startTime).Active(0).Ready(0).Failed(2).Terminating(1).Obj(),
+			localJob:    baseJob.Clone().UID("uid-1").Suspend(true).StartTime(startTime).Active(1).Ready(1).Failed(2).Terminating(1).Obj(),
+			expectedUID: "uid-1",
+			wantJob:     baseJob.Clone().UID("uid-1").Suspend(true).StartTime(startTime).Active(0).Ready(0).Failed(2).Terminating(1).Obj(),
 			wantPatches: 1,
+		},
+		"Job with mismatched UID": {
+			localJob:    baseJob.Clone().UID("uid-2").Suspend(true).StartTime(startTime).Active(1).Ready(1).Failed(2).Terminating(1).Obj(),
+			expectedUID: "uid-1",
+			wantJob:     baseJob.Clone().UID("uid-2").Suspend(true).StartTime(startTime).Active(1).Ready(1).Failed(2).Terminating(1).Obj(),
 		},
 		"Job without a ready count": {
 			localJob:    baseJob.Clone().Suspend(true).Active(1).Obj(),
@@ -1126,7 +1133,7 @@ func Test_multiKueueAdapter_ResetLocalStatus(t *testing.T) {
 			}).Build()
 
 			key := types.NamespacedName{Name: "test", Namespace: TestNamespace}
-			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key); err != nil {
+			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key, tc.expectedUID); err != nil {
 				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
 			}
 			if patches != tc.wantPatches {

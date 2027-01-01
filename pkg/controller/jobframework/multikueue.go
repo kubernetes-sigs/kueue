@@ -97,8 +97,10 @@ type MultiKueueLocalStatusResetter interface {
 	// quota reservation, or no remote workload is admitted, its admission check
 	// is not Ready, and every worker cluster is reachable. It may be called on
 	// every reconcile, so it should not write when there is nothing to reset.
-	// A missing local object is not an error.
-	ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error
+	// A missing local object is not an error. If expectedUID is non-empty and
+	// does not match the local object's UID, it leaves the object unchanged so a
+	// stale workload cannot reset a recreated object with the same name.
+	ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName, expectedUID types.UID) error
 }
 
 // MultiKueueMultiWorkloadAdapter is an optional interface for MultiKueue adapters

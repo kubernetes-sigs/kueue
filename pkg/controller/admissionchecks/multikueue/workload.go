@@ -136,6 +136,7 @@ type wlGroup struct {
 	acName              kueue.AdmissionCheckReference
 	jobAdapter          jobframework.MultiKueueAdapter
 	controllerKey       types.NamespacedName
+	controllerUID       types.UID
 	unavailableClusters []string
 }
 
@@ -434,10 +435,12 @@ func (w *wlReconciler) Reconcile(ctx context.Context, req reconcile.Request) (re
 
 	// Without an adapter, the remote controller objects are found through the remote workloads.
 	var controllerName string
+	var controllerUID types.UID
 	if adapter != nil {
 		controllerName = owner.Name
+		controllerUID = owner.UID
 	}
-	grp, err := w.readGroup(ctx, wl, mkAc.Name, adapter, controllerName)
+	grp, err := w.readGroup(ctx, wl, mkAc.Name, adapter, controllerName, controllerUID)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -683,7 +686,14 @@ func (w *wlReconciler) syncReplacedSliceTerminalStatus(
 // readGroup builds the wlGroup of the local workload. It reads the remote workload from each
 // connected cluster returned by remoteClientsForWorkload, storing nil when the cluster has no
 // remote workload, and records the clusters that cannot be read.
-func (w *wlReconciler) readGroup(ctx context.Context, local *kueue.Workload, acName kueue.AdmissionCheckReference, adapter jobframework.MultiKueueAdapter, controllerName string) (*wlGroup, error) {
+func (w *wlReconciler) readGroup(
+	ctx context.Context,
+	local *kueue.Workload,
+	acName kueue.AdmissionCheckReference,
+	adapter jobframework.MultiKueueAdapter,
+	controllerName string,
+	controllerUID types.UID,
+) (*wlGroup, error) {
 	rClients, unavailable, err := w.remoteClientsForWorkload(ctx, acName, local)
 	if err != nil {
 		return nil, fmt.Errorf("admission check %q: %w", acName, err)
@@ -697,6 +707,7 @@ func (w *wlReconciler) readGroup(ctx context.Context, local *kueue.Workload, acN
 		acName:              acName,
 		jobAdapter:          adapter,
 		controllerKey:       types.NamespacedName{Name: controllerName, Namespace: local.Namespace},
+		controllerUID:       controllerUID,
 		unavailableClusters: unavailable,
 	}
 
@@ -1124,7 +1135,7 @@ func (w *wlReconciler) resetLocalStatus(ctx context.Context, group *wlGroup) err
 	if !ok {
 		return nil
 	}
-	return resetter.ResetLocalStatus(ctx, w.client, group.controllerKey)
+	return resetter.ResetLocalStatus(ctx, w.client, group.controllerKey, group.controllerUID)
 }
 
 // updateRemoteWorkload updates the remote Workload in the cases that keep its

@@ -238,10 +238,13 @@ var _ jobframework.MultiKueueLocalStatusResetter = (*multiKueueAdapter)(nil)
 // remote Job. No job controller updates a Job managed by MultiKueue, so if the
 // remote Job is removed before its final status is copied back, nothing else
 // sets status.active to zero and the evicted Workload keeps its quota.
-func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName, expectedUID types.UID) error {
 	localJob := batchv1.Job{}
 	if err := localClient.Get(ctx, key, &localJob); err != nil {
 		return client.IgnoreNotFound(err)
+	}
+	if expectedUID != "" && localJob.UID != expectedUID {
+		return nil
 	}
 	if ptr.Deref(localJob.Spec.ManagedBy, "") != kueue.MultiKueueControllerName || !localJob.DeletionTimestamp.IsZero() {
 		return nil

@@ -21,6 +21,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	jobsetapi "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	"sigs.k8s.io/kueue/pkg/controller/constants"
@@ -49,6 +50,12 @@ func MakeTrainJob(name, ns string) *TrainJobWrapper {
 // Clone returns deep copy of the TrainJobWrapper
 func (t *TrainJobWrapper) Clone() *TrainJobWrapper {
 	return &TrainJobWrapper{TrainJob: *t.DeepCopy()}
+}
+
+// UID updates the uid of the TrainJob.
+func (t *TrainJobWrapper) UID(uid string) *TrainJobWrapper {
+	t.ObjectMeta.UID = types.UID(uid)
+	return t
 }
 
 // RuntimePatches sets the runtime patches on the TrainJob
