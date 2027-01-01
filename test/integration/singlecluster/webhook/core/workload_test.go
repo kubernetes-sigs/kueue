@@ -121,6 +121,35 @@ var _ = ginkgo.Describe("Workload validating webhook", func() {
 	now := time.Now().Truncate(time.Second)
 
 	ginkgo.Context("When creating a Workload", func() {
+		ginkgo.It("Should reject directly-created grouped legacy slicing when the gate is disabled", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASGroupedPodSetSlicing, false)
+			wl := utiltestingapi.MakeWorkload("wl", ns.Name).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, wl)).To(integration.BeForbiddenErrorWithMessage("spec.podSets[0].topologyRequest.podSetGroupName"))
+		})
+
+		ginkgo.It("Should reject directly-created grouped multi-layer slicing when the gate is disabled", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASGroupedPodSetSlicing, false)
+			wl := utiltestingapi.MakeWorkload("wl", ns.Name).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyConstraints(kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 2}).
+						Obj(),
+				).
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, wl)).To(integration.BeForbiddenErrorWithMessage("spec.podSets[0].topologyRequest.podSetGroupName"))
+		})
+
 		ginkgo.DescribeTable("Should have valid PodSet when creating", func(podSetsCapacity int, podSetCount int, isInvalid bool) {
 			podSets := make([]kueue.PodSet, podSetsCapacity)
 			for i := range podSets {
@@ -619,6 +648,101 @@ var _ = ginkgo.Describe("Workload validating webhook", func() {
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			gomega.Expect(k8sClient.Delete(ctx, workloadPriorityClass)).To(gomega.Succeed())
 			gomega.Expect(k8sClient.Delete(ctx, priorityClass)).To(gomega.Succeed())
+		})
+
+		ginkgo.It("Should reject a new leader joining an existing sliced group when the gate is disabled", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASGroupedPodSetSlicing, true)
+			wl := utiltestingapi.MakeWorkload("wl", ns.Name).
+				PodSets(
+					*utiltestingapi.MakePodSet("leader", 1).
+						RequiredTopologyRequest("cloud.com/block").
+						Obj(),
+					*utiltestingapi.MakePodSet("workers", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASGroupedPodSetSlicing, false)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+				wl.Spec.PodSets[0] = *utiltestingapi.MakePodSet("leader", 1).
+					RequiredTopologyRequest("cloud.com/block").
+					PodSetGroup("group").
+					Obj()
+				g.Expect(k8sClient.Update(ctx, wl)).To(integration.BeForbiddenErrorWithMessage("spec.podSets[0].topologyRequest.podSetGroupName"))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("Should reject adding slicing to an existing group when the gate is disabled", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASGroupedPodSetSlicing, false)
+			wl := utiltestingapi.MakeWorkload("wl", ns.Name).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+				updated := utiltestingapi.MakePodSet("main", 4).
+					RequiredTopologyRequest("cloud.com/block").
+					PodSetGroup("group").
+					SliceRequiredTopologyRequest("kubernetes.io/hostname").
+					SliceSizeTopologyRequest(2).
+					Obj()
+				wl.Spec.PodSets = []kueue.PodSet{*updated}
+				g.Expect(k8sClient.Update(ctx, wl)).To(integration.BeForbiddenErrorWithMessage("spec.podSets[0].topologyRequest.podSetGroupName"))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("Should allow member reordering, status updates and finalizer removal after disabling grouped slicing", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASGroupedPodSetSlicing, true)
+			wl := utiltestingapi.MakeWorkload("wl", ns.Name).
+				Finalizers(kueue.ResourceInUseFinalizerName).
+				PodSets(
+					*utiltestingapi.MakePodSet("leader", 1).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						Obj(),
+					*utiltestingapi.MakePodSet("workers", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASGroupedPodSetSlicing, false)
+
+			ginkgo.By("reordering the same group members after disabling the gate")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+				wl.Spec.PodSets[0], wl.Spec.PodSets[1] = wl.Spec.PodSets[1], wl.Spec.PodSets[0]
+				g.Expect(k8sClient.Update(ctx, wl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("updating status with the group members unchanged")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+				apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
+					Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue, Reason: "Succeeded", Message: "Finished", ObservedGeneration: wl.Generation,
+				})
+				g.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("removing the finalizer with the group members unchanged")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+				wl.Finalizers = nil
+				g.Expect(k8sClient.Update(ctx, wl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should refuse a status update reserving quota with no admission", func() {

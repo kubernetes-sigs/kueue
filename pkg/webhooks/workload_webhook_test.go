@@ -388,6 +388,113 @@ func TestValidateWorkload(t *testing.T) {
 				Obj(),
 			wantErr: nil,
 		},
+		"grouped slicing is accepted when both TAS gates are disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false, features.TASGroupedPodSetSlicing: false},
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+		},
+		"grouped multi-layer slicing is accepted when both TAS gates are disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false, features.TASGroupedPodSetSlicing: false},
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyConstraints(kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 2}).
+						Obj(),
+				).
+				Obj(),
+		},
+		"grouped slicing is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"grouped multi-layer slicing is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyConstraints(kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 2}).
+						Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"grouped slicing is accepted with the gate enabled": {
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+		},
+		"grouped multi-layer slicing is accepted with the gate enabled": {
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyConstraints(kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 2}).
+						Obj(),
+				).
+				Obj(),
+		},
+		"grouping without slicing is accepted with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						Obj(),
+				).
+				Obj(),
+		},
+		"slicing without grouping is accepted with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+		},
+		"multi-layer slicing without grouping is accepted with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						SliceRequiredTopologyConstraints(kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 2}).
+						Obj(),
+				).
+				Obj(),
+		},
 		"should reject non-positive podSetSliceSize": {
 			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(
@@ -824,6 +931,41 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	specPath := field.NewPath("spec")
 	podSetsPath := specPath.Child("podSets")
+
+	slicedWorkers := utiltestingapi.MakePodSet("workers", 4).
+		RequiredTopologyRequest("cloud.com/block").
+		PodSetGroup("group").
+		SliceRequiredTopologyRequest("kubernetes.io/hostname").
+		SliceSizeTopologyRequest(2)
+	multiLayerWorkers := utiltestingapi.MakePodSet("workers", 4).
+		RequiredTopologyRequest("cloud.com/block").
+		PodSetGroup("group").
+		SliceRequiredTopologyConstraints(kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 2})
+	ungroupedLeader := utiltestingapi.MakePodSet("leader", 1).
+		RequiredTopologyRequest("cloud.com/block")
+	groupedLeader := ungroupedLeader.Clone().
+		PodSetGroup("group")
+	slicedGroupWorkload := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+		PodSets(
+			*ungroupedLeader.Clone().
+				Obj(),
+			*slicedWorkers.Clone().
+				Obj(),
+		)
+	multiLayerGroupWorkload := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+		PodSets(
+			*ungroupedLeader.Clone().
+				Obj(),
+			*multiLayerWorkers.Clone().
+				Obj(),
+		)
+	groupedWorkload := slicedGroupWorkload.Clone().
+		PodSets(
+			*groupedLeader.Clone().
+				Obj(),
+			*slicedWorkers.Clone().
+				Obj(),
+		)
 	// A PodSet written before WorkloadValidateResourcesAreNonNegative still
 	// carries the quantity. Each case clones the Workload so updates do not
 	// share state.
@@ -849,6 +991,460 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 		wantErr       error
 		wantWarnings  admission.Warnings
 	}{
+		"adding a leader to an existing sliced group is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: slicedGroupWorkload.Clone().
+				Obj(),
+			after: groupedWorkload.Clone().
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"adding a leader to an existing multi-layer sliced group is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: multiLayerGroupWorkload.Clone().
+				Obj(),
+			after: multiLayerGroupWorkload.Clone().
+				PodSets(
+					*groupedLeader.Clone().
+						Obj(),
+					*multiLayerWorkers.Clone().
+						Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"adding a new leader PodSet to an existing sliced group is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: slicedGroupWorkload.Clone().
+				PodSets(
+					*slicedWorkers.Clone().
+						Obj(),
+				).
+				Obj(),
+			after: groupedWorkload.Clone().
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"moving a leader from another group into a sliced group is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: slicedGroupWorkload.Clone().
+				PodSets(
+					*ungroupedLeader.Clone().
+						PodSetGroup("other").
+						Obj(),
+					*slicedWorkers.Clone().
+						Obj(),
+				).
+				Obj(),
+			after: groupedWorkload.Clone().
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"renaming a member of an existing sliced group is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: groupedWorkload.Clone().
+				Obj(),
+			after: groupedWorkload.Clone().
+				PodSets(
+					*utiltestingapi.MakePodSet("new-leader", 1).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						Obj(),
+					*slicedWorkers.Clone().
+						Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"reordering members of an existing sliced group is allowed with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: groupedWorkload.Clone().
+				Obj(),
+			after: groupedWorkload.Clone().
+				PodSets(
+					*slicedWorkers.Clone().
+						Obj(),
+					*groupedLeader.Clone().
+						Obj(),
+				).
+				Obj(),
+		},
+		"updating status of an existing sliced group is allowed with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: groupedWorkload.Clone().
+				Obj(),
+			after: groupedWorkload.Clone().
+				FinishedAt(now).
+				Obj(),
+		},
+		"removing a finalizer from an existing sliced group is allowed with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: groupedWorkload.Clone().
+				Finalizers(kueue.ResourceInUseFinalizerName).
+				Obj(),
+			after: groupedWorkload.Clone().
+				Obj(),
+		},
+		"removing a leader from an existing sliced group is allowed with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: groupedWorkload.Clone().
+				Obj(),
+			after: slicedGroupWorkload.Clone().
+				Obj(),
+		},
+		"adding a leader to an existing sliced group is allowed with the gate enabled": {
+			before: slicedGroupWorkload.Clone().
+				Obj(),
+			after: groupedWorkload.Clone().
+				Obj(),
+		},
+		"adding a leader to an existing sliced group is allowed when both TAS gates are disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false, features.TASGroupedPodSetSlicing: false},
+			before: slicedGroupWorkload.Clone().
+				Obj(),
+			after: groupedWorkload.Clone().
+				Obj(),
+		},
+		"adding a leader to a group without slicing is allowed with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: slicedGroupWorkload.Clone().
+				PodSets(
+					*ungroupedLeader.Clone().
+						Obj(),
+					*utiltestingapi.MakePodSet("workers", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						Obj(),
+				).
+				Obj(),
+			after: groupedWorkload.Clone().
+				PodSets(
+					*groupedLeader.Clone().
+						Obj(),
+					*utiltestingapi.MakePodSet("workers", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						Obj(),
+				).
+				Obj(),
+		},
+		"adding grouped slicing is accepted when both TAS gates are disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false, features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+		},
+		"adding grouped slicing is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"adding a group to existing slicing is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"adding grouped multi-layer slicing is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyConstraints(kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 2}).
+						Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"changing grouped slice topology is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("cloud.com/rack").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"adding grouped slicing is accepted with the gate enabled": {
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+		},
+		"removing grouping preserves slicing with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+		},
+		"changing grouped slice size is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(1).
+						Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"changing grouped multi-layer slicing is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyConstraints(kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 2}).
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyConstraints(kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 1}).
+						Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"changing group name on sliced podset is rejected with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("other").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{field.Forbidden(podSetsPath.Index(0).Child("topologyRequest", "podSetGroupName"), "")}.ToAggregate(),
+		},
+		"reordering podsets preserves unchanged grouped slicing with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+					*utiltestingapi.MakePodSet("other", 1).
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("other", 1).
+						Obj(),
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+		},
+		"unchanged grouped slicing allows finalizer removal with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Finalizers(kueue.ResourceInUseFinalizerName).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+		},
+		"unchanged grouped multi-layer slicing allows metadata updates with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyConstraints(kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 2}).
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyConstraints(kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 2}).
+						Obj(),
+				).
+				Labels(map[string]string{"team": "ml"}).
+				Obj(),
+		},
+		"removing grouped slicing is allowed with the gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						SliceRequiredTopologyRequest("kubernetes.io/hostname").
+						SliceSizeTopologyRequest(2).
+						Obj(),
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group").
+						Obj(),
+				).
+				Obj(),
+		},
 		"unchanged preferred topology allows finalizer removal": {
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("main", 1).
