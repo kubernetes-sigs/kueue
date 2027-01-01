@@ -31,6 +31,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1520,6 +1521,34 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 			})
 
+			ginkgo.It("admits a higher-priority workload while a lower-priority unmanaged TAS Pod remains bound", func() {
+				priorityClass := utiltesting.MakePriorityClass("tas-high-priority").PriorityValue(100).Obj()
+				behavioral.MustCreate(ctx, k8sClient, priorityClass)
+				ginkgo.DeferCleanup(func() {
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, priorityClass, true)
+				})
+
+				pod := testingpod.MakePod("unmanaged-pod", ns.Name).
+					NodeName("node1").TerminationGracePeriod(0).Request(corev1.ResourceCPU, "1").
+					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").Obj()
+				behavioral.MustCreate(ctx, k8sClient, pod)
+				integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, pod)
+				expectPhysicalNodeCapacity("0", "2")
+
+				wl := utiltestingapi.MakeWorkload("high-priority", ns.Name).
+					Queue(kueue.LocalQueueName(localQueue.Name)).Priority(priorityClass.Value).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+						PriorityClass(priorityClass.Name).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, wl)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+
+				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+				gomega.Expect(pod.Spec.NodeName).To(gomega.Equal("node1"))
+				gomega.Expect(pod.Status.Phase).To(gomega.Equal(corev1.PodRunning))
+				gomega.Expect(pod.DeletionTimestamp).To(gomega.BeNil())
+			})
+
 			ginkgo.It("uses reservation-only accounting when residual Pod accounting is disabled", func() {
 				oldWl := utiltestingapi.MakeWorkload("old-wl", ns.Name).
 					Queue("local-queue").Request(corev1.ResourceCPU, "1").Obj()
@@ -1841,6 +1870,135 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						g.Expect(client.IgnoreNotFound(k8sClient.Update(ctx, nonTasPod))).Should(gomega.Succeed())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				})
+			})
+		})
+
+		ginkgo.When("a lower-priority unmanaged Pod holds capacity needed after quota preemption", func() {
+			var (
+				nodes        []corev1.Node
+				tasFlavor    *kueue.ResourceFlavor
+				topology     *kueue.Topology
+				clusterQueue *kueue.ClusterQueue
+				lowPriority  *schedulingv1.PriorityClass
+			)
+
+			ginkgo.BeforeEach(func() {
+				lowPriority = utiltesting.MakePriorityClass("unmanaged-low").PriorityValue(-50).Obj()
+				behavioral.MustCreate(ctx, k8sClient, lowPriority)
+
+				node := testingnode.MakeNode("node1").
+					Label("node-group", "tas").
+					Label(utiltesting.DefaultBlockTopologyLevel, "b1").
+					Label(utiltesting.DefaultRackTopologyLevel, "r1").
+					Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("1"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready()
+				nodes = []corev1.Node{
+					*node.Obj(),
+					*node.Clone().Name("node2").Label(corev1.LabelHostname, "node2").Obj(),
+				}
+				integration.CreateNodesWithStatus(ctx, k8sClient, nodes)
+
+				topology = utiltestingapi.MakeDefaultThreeLevelTopology("default")
+				behavioral.MustCreate(ctx, k8sClient, topology)
+
+				tasFlavor = utiltestingapi.MakeResourceFlavor("tas-flavor").
+					NodeLabel("node-group", "tas").
+					TopologyName("default").Obj()
+				behavioral.MustCreate(ctx, k8sClient, tasFlavor)
+
+				clusterQueue = utiltestingapi.MakeClusterQueue("cluster-queue").
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(tasFlavor.Name).Resource(corev1.ResourceCPU, "2").Obj()).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, clusterQueue)
+				behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, clusterQueue)
+
+				behavioral.MustCreate(ctx, k8sClient,
+					utiltestingapi.MakeLocalQueue("local-queue", ns.Name).ClusterQueue(clusterQueue.Name).Obj())
+			})
+
+			ginkgo.AfterEach(func() {
+				gomega.Expect(forceDeleteNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, tasFlavor, true)
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, topology, true)
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lowPriority, true)
+				for _, node := range nodes {
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, &node, true)
+				}
+			})
+
+			ginkgo.It("preempts for quota and admits the Workload while the unmanaged Pod is still bound", func() {
+				unmanagedPod := testingpod.MakePod("unmanaged", ns.Name).
+					NodeName("node2").
+					TerminationGracePeriod(0).
+					Request(corev1.ResourceCPU, "1").
+					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+					PriorityClass(lowPriority.Name).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, unmanagedPod)
+				integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, unmanagedPod)
+				// Pod creation does not wait for the PodUsage reconciler. Observe its
+				// accounting before creating the Workloads.
+				gomega.Eventually(func(g gomega.Gomega) {
+					snapshot, err := schedulerCache.Snapshot(ctx)
+					g.Expect(err).NotTo(gomega.HaveOccurred())
+					cq := snapshot.ClusterQueue(kueue.ClusterQueueReference(clusterQueue.Name))
+					g.Expect(cq).NotTo(gomega.BeNil())
+					flavor := cq.TASFlavors[kueue.ResourceFlavorReference(tasFlavor.Name)]
+					g.Expect(flavor).NotTo(gomega.BeNil())
+					capacity, err := flavor.SerializeFreeCapacityPerDomain()
+					g.Expect(err).NotTo(gomega.HaveOccurred())
+					var domains map[string]struct {
+						FreeCapacity map[string]string `json:"freeCapacity"`
+					}
+					g.Expect(json.Unmarshal([]byte(capacity), &domains)).To(gomega.Succeed())
+					g.Expect(domains["node2"].FreeCapacity).To(gomega.HaveKeyWithValue("cpu", "0"))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				low := utiltestingapi.MakeWorkload("low", ns.Name).
+					Queue("local-queue").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+						RequiredTopologyRequest(utiltesting.DefaultRackTopologyLevel).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, low)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, low)
+				// high can preempt low only once low is in Kueue's cache.
+				gomega.Eventually(func(g gomega.Gomega) {
+					snapshot, err := schedulerCache.Snapshot(ctx)
+					g.Expect(err).NotTo(gomega.HaveOccurred())
+					cq := snapshot.ClusterQueue(kueue.ClusterQueueReference(clusterQueue.Name))
+					g.Expect(cq).NotTo(gomega.BeNil())
+					g.Expect(cq.Workloads).To(gomega.HaveKey(workload.Key(low)))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				high := utiltestingapi.MakeWorkload("high", ns.Name).
+					Queue("local-queue").
+					Priority(100).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
+						RequiredTopologyRequest(utiltesting.DefaultRackTopologyLevel).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, high)
+				behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, low)
+				behavioral.FinishEvictionForWorkloads(ctx, k8sClient, low)
+
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, high)
+				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(high), high)).To(gomega.Succeed())
+				gomega.Expect(high.Status.Admission.PodSetAssignments[0].TopologyAssignment).To(gomega.BeComparableTo(
+					utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node1"}, 1).Obj()).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node2"}, 1).Obj()).
+						Obj(),
+				))
 			})
 		})
 

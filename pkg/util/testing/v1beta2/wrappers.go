@@ -509,6 +509,24 @@ func (p *PodSetWrapper) PodSpec(ps corev1.PodSpec) *PodSetWrapper {
 	return p
 }
 
+// Priority sets the resolved priority on the Pod template.
+func (p *PodSetWrapper) Priority(priority int32) *PodSetWrapper {
+	p.Template.Spec.Priority = &priority
+	return p
+}
+
+// PreemptionPolicy sets the preemption policy on the Pod template.
+func (p *PodSetWrapper) PreemptionPolicy(policy corev1.PreemptionPolicy) *PodSetWrapper {
+	p.Template.Spec.PreemptionPolicy = &policy
+	return p
+}
+
+// SchedulerName sets the scheduler name on the Pod template.
+func (p *PodSetWrapper) SchedulerName(name string) *PodSetWrapper {
+	p.Template.Spec.SchedulerName = name
+	return p
+}
+
 func (p *PodSetWrapper) PriorityClass(pc string) *PodSetWrapper {
 	p.Template.Spec.PriorityClassName = pc
 	return p

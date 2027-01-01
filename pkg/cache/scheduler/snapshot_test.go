@@ -3872,3 +3872,41 @@ func TestSimulatorForNilClusterQueue(t *testing.T) {
 		t.Errorf("SimulatorFor(nil) = %v, want nil", got)
 	}
 }
+
+func TestHasUnmanagedTASPodCandidates(t *testing.T) {
+	unmanaged := testingpod.MakePod("unmanaged", "outside").NodeName("x1").
+		Request(corev1.ResourceCPU, "1").
+		Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true")
+	cases := map[string]struct {
+		pods []*corev1.Pod
+		want bool
+	}{
+		"no bound Pods": {},
+		"unmanaged Pod": {
+			pods: []*corev1.Pod{unmanaged.Clone().Obj()},
+			want: true,
+		},
+		"terminating unmanaged Pod": {
+			pods: []*corev1.Pod{unmanaged.Clone().Finalizer("kueue.x-k8s.io/test").DeletionTimestamp(time.Now()).Obj()},
+		},
+		"Pod that belongs to a Workload": {
+			pods: []*corev1.Pod{unmanaged.Clone().Annotation(kueue.WorkloadAnnotation, "old").Obj()},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cache := New(utiltesting.NewFakeClient())
+			for _, pod := range tc.pods {
+				cache.TASCache().UpdateTASPodUsage(pod, log)
+			}
+			snap, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("snapshot: %v", err)
+			}
+			if got := snap.HasUnmanagedTASPodCandidates(); got != tc.want {
+				t.Errorf("HasUnmanagedTASPodCandidates() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}

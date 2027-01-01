@@ -55,6 +55,12 @@ func (p *PriorityClassWrapper) PriorityValue(v int32) *PriorityClassWrapper {
 	return p
 }
 
+// PreemptionPolicy sets the preemption policy of the PriorityClass.
+func (p *PriorityClassWrapper) PreemptionPolicy(policy corev1.PreemptionPolicy) *PriorityClassWrapper {
+	p.PriorityClass.PreemptionPolicy = &policy
+	return p
+}
+
 // Obj returns the inner PriorityClass.
 func (p *PriorityClassWrapper) Obj() *schedulingv1.PriorityClass {
 	return &p.PriorityClass

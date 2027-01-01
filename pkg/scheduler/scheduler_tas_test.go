@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"strconv"
 	"sync"
 	"testing"
@@ -716,7 +717,491 @@ func TestScheduleForTAS(t *testing.T) {
 			PodSets(*utiltestingapi.MakePodSet("one", 1).RequiredTopologyRequest(corev1.LabelHostname).
 				NodeSelector(map[string]string{corev1.LabelHostname: "x1"}).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 	}
+	// Fixtures for a lower-priority unmanaged Pod that holds TAS capacity: each
+	// node holds 1 CPU, and the unmanaged Pod holds x2.
+	unmanagedRackNode := testingnode.MakeNode("x1").
+		Label("tas-node", "true").
+		Label(tasRackLabel, "r1").
+		Label(corev1.LabelHostname, "x1").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10"),
+		}).Ready()
+	unmanagedRackNodes := []corev1.Node{
+		*unmanagedRackNode.Clone().Obj(), *unmanagedRackNode.Clone().Name("x2").Label(corev1.LabelHostname, "x2").Obj(),
+	}
+	unmanagedPod := testingpod.MakePod("unmanaged", "default").UID("unmanaged-uid").
+		NodeName("x2").Request(corev1.ResourceCPU, "1").
+		Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+		PriorityClass("unmanaged-low").Priority(-50).
+		StatusPhase(corev1.PodRunning)
+	quotaAndUnmanagedPreemptionClusterQueue := *utiltestingapi.MakeClusterQueue("tas-main").
+		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+			Resource(corev1.ResourceCPU, "2").Obj()).
+		Obj()
+	lowWorkload := utiltestingapi.MakeWorkload("low", "default").
+		UID("low-uid").
+		Queue("tas-main").
+		Priority(0).
+		PodSets(*utiltestingapi.MakePodSet("one", 1).
+			RequiredTopologyRequest(tasRackLabel).
+			Request(corev1.ResourceCPU, "1").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+			utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").Count(1).
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).Obj()).Obj(),
+		).Obj(), now).
+		AdmittedAt(true, now)
+	highWorkload := utiltestingapi.MakeWorkload("high", "default").
+		UID("high-uid").
+		JobUID("high-job-uid").
+		Queue("tas-main").
+		Priority(100).
+		PodSets(*utiltestingapi.MakePodSet("one", 2).
+			RequiredTopologyRequest(tasRackLabel).
+			Request(corev1.ResourceCPU, "1").
+			Obj())
+	// The Pod of the preempted Workload low, still terminating on x1.
+	preemptedPod := testingpod.MakePod("low-pod", "default").UID("low-pod-uid").
+		NodeName("x1").Request(corev1.ResourceCPU, "1").
+		Annotation(kueue.WorkloadAnnotation, "low").
+		Annotation(kueue.PodSetRequiredTopologyAnnotation, tasRackLabel).
+		Label(constants.PodSetLabel, "one").OwnerReferenceWithUID("low", jobGVK, "low-job-uid").
+		StatusPhase(corev1.PodRunning).Finalizer("kueue.x-k8s.io/test").DeletionTimestamp(now)
+	quotaAndUnmanagedPreemptionEvents := []utiltesting.EventRecord{
+		utiltesting.MakeEventRecord("default", "low", "EvictedDueToPreempted", corev1.EventTypeNormal).
+			Message("Preempted to accommodate a workload (UID: high-uid, JobUID: high-job-uid) due to prioritization in the ClusterQueue; preemptor path: /tas-main; preemptee path: /tas-main").
+			Obj(),
+		utiltesting.MakeEventRecord("default", "low", "Preempted", corev1.EventTypeNormal).
+			Message("Preempted to accommodate a workload (UID: high-uid, JobUID: high-job-uid) due to prioritization in the ClusterQueue; preemptor path: /tas-main; preemptee path: /tas-main; preemptor effective priority: 100 (base: 100, boost: 0); preemptee effective priority: 0 (base: 0, boost: 0)").
+			Obj(),
+		utiltesting.MakeEventRecord("default", "high", "PreemptedWorkload", corev1.EventTypeNormal).
+			Message("Preempted workload default/low (UID: low-uid) in ClusterQueue tas-main; preemptor effective priority: 100 (base: 100, boost: 0); preemptee effective priority: 0 (base: 0, boost: 0)").
+			Obj(),
+		utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).
+			Message("couldn't assign flavors to pod set one: insufficient unused quota for cpu in flavor tas-default, 1 more needed. Pending the preemption of 1 workload(s)").
+			Obj(),
+	}
 	cases := map[string]tasScheduleForTASCase{
+		// A lower-priority Workload holds x1 and half of the quota. The incoming
+		// Workload needs both quota preemption and the unmanaged Pod's node.
+		"quota preemption also needs the capacity of a lower-priority unmanaged Pod": {
+			nodes:           unmanagedRackNodes,
+			tasPods:         []corev1.Pod{*unmanagedPod.Clone().Obj()},
+			topologies:      []kueue.Topology{defaultTwoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASTwoLevelFlavor},
+			clusterQueues:   []kueue.ClusterQueue{quotaAndUnmanagedPreemptionClusterQueue},
+			workloads:       []kueue.Workload{*lowWorkload.Clone().Obj(), *highWorkload.Clone().Obj()},
+			wantLeft:        map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/high"}},
+			wantEvents:      quotaAndUnmanagedPreemptionEvents,
+		},
+		"quota preemption does not use the capacity of an unmanaged Pod with the same priority": {
+			nodes:                unmanagedRackNodes,
+			tasPods:              []corev1.Pod{*unmanagedPod.Clone().PriorityClass("").Priority(0).Obj()},
+			topologies:           []kueue.Topology{defaultTwoLevelTopology},
+			resourceFlavors:      []kueue.ResourceFlavor{defaultTASTwoLevelFlavor},
+			clusterQueues:        []kueue.ClusterQueue{quotaAndUnmanagedPreemptionClusterQueue},
+			workloads:            []kueue.Workload{*lowWorkload.Clone().Obj(), *highWorkload.Clone().Obj()},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/high"}},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).
+					Message(`couldn't assign flavors to pod set one: topology "tas-two-level" allows to fit only 1 out of 2 pod(s); all pods must fit in a single "cloud.provider.com/rack" topology domain. Total nodes: 2; excluded: resource "cpu": 1`).
+					Obj(),
+			},
+		},
+		"workload waits for the terminating Pod of a preempted Workload while a lower-priority unmanaged Pod holds the other node": {
+			nodes:           unmanagedRackNodes,
+			tasPods:         []corev1.Pod{*preemptedPod.Clone().Obj(), *unmanagedPod.Clone().Obj()},
+			topologies:      []kueue.Topology{defaultTwoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASTwoLevelFlavor},
+			clusterQueues:   []kueue.ClusterQueue{quotaAndUnmanagedPreemptionClusterQueue},
+			workloads:       []kueue.Workload{*highWorkload.Clone().Obj()},
+			wantLeft:        map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/high"}},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).
+					Message("Workload will fit after bound Pods from released TAS reservations terminate or are deleted").Obj(),
+			},
+		},
+		"workload does not wait for a terminating Pod and an unmanaged Pod when the rack is still too small": {
+			nodes:           unmanagedRackNodes,
+			tasPods:         []corev1.Pod{*preemptedPod.Clone().Obj(), *unmanagedPod.Clone().Obj()},
+			topologies:      []kueue.Topology{defaultTwoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASTwoLevelFlavor},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("tas-main").
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "3").Obj()).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*highWorkload.Clone().
+					PodSets(*utiltestingapi.MakePodSet("one", 3).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/high"}},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).
+					Message(`couldn't assign flavors to pod set one: topology "tas-two-level" doesn't allow to fit any of 3 pod(s); all pods must fit in a single "cloud.provider.com/rack" topology domain. Total nodes: 2; excluded: resource "cpu": 2`).
+					Obj(),
+			},
+		},
+		"workload is admitted when an unmanaged Pod alone holds the capacity and an unrelated Pod terminates": {
+			nodes: []corev1.Node{
+				*unmanagedRackNode.Clone().Obj(),
+				*unmanagedRackNode.Clone().Name("x2").Label(corev1.LabelHostname, "x2").Obj(),
+				*unmanagedRackNode.Clone().Name("x3").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "x3").Obj(),
+			},
+			tasPods:         []corev1.Pod{*preemptedPod.Clone().NodeName("x3").Obj(), *unmanagedPod.Clone().Obj()},
+			topologies:      []kueue.Topology{defaultTwoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASTwoLevelFlavor},
+			clusterQueues:   []kueue.ClusterQueue{quotaAndUnmanagedPreemptionClusterQueue},
+			workloads:       []kueue.Workload{*highWorkload.Clone().Obj()},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/high": *utiltestingapi.MakeAdmission("tas-main").PodSets(
+					utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "2").Count(2).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x2"}, 1).Obj()).Obj()).Obj(),
+				).Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "high", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "high", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+		},
+		"two ClusterQueues do not both preempt for the capacity of the same unmanaged Pod in one cycle": {
+			nodes: []corev1.Node{
+				*unmanagedRackNode.Clone().Obj(),
+				*unmanagedRackNode.Clone().Name("x2").Label(corev1.LabelHostname, "x2").Obj(),
+				*unmanagedRackNode.Clone().Name("x3").Label(corev1.LabelHostname, "x3").Obj(),
+			},
+			tasPods:         []corev1.Pod{*unmanagedPod.Clone().Obj()},
+			topologies:      []kueue.Topology{defaultTwoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASTwoLevelFlavor},
+			clusterQueues: []kueue.ClusterQueue{
+				quotaAndUnmanagedPreemptionClusterQueue,
+				*utiltestingapi.MakeClusterQueue("tas-other").
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+						Resource(corev1.ResourceCPU, "2").Obj()).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*lowWorkload.Clone().Obj(),
+				*highWorkload.Clone().Creation(now.Add(-2 * time.Second)).Obj(),
+				*utiltestingapi.MakeWorkload("low-other", "default").UID("low-other-uid").
+					Queue("tas-other").Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).RequiredTopologyRequest(tasRackLabel).
+						Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-other").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").Count(1).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x3"}, 1).Obj()).Obj()).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("high-other", "default").UID("high-other-uid").JobUID("high-other-job-uid").
+					Queue("tas-other").Priority(100).Creation(now.Add(-time.Second)).
+					PodSets(*utiltestingapi.MakePodSet("one", 2).RequiredTopologyRequest(tasRackLabel).
+						Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+			// Booking the first preemptor's usage keeps the second from preempting
+			// a Workload for the same unmanaged Pod's capacity.
+			wantLeft:             map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/high"}},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{"tas-other": {"default/high-other"}},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "low", "EvictedDueToPreempted", corev1.EventTypeNormal).
+					Message("Preempted to accommodate a workload (UID: high-uid, JobUID: high-job-uid) due to prioritization in the ClusterQueue; preemptor path: /tas-main; preemptee path: /tas-main").
+					Obj(),
+				utiltesting.MakeEventRecord("default", "low", "Preempted", corev1.EventTypeNormal).
+					Message("Preempted to accommodate a workload (UID: high-uid, JobUID: high-job-uid) due to prioritization in the ClusterQueue; preemptor path: /tas-main; preemptee path: /tas-main; preemptor effective priority: 100 (base: 100, boost: 0); preemptee effective priority: 0 (base: 0, boost: 0)").
+					Obj(),
+				utiltesting.MakeEventRecord("default", "high", "PreemptedWorkload", corev1.EventTypeNormal).
+					Message("Preempted workload default/low (UID: low-uid) in ClusterQueue tas-main; preemptor effective priority: 100 (base: 100, boost: 0); preemptee effective priority: 0 (base: 0, boost: 0)").
+					Obj(),
+				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).
+					Message("couldn't assign flavors to pod set one: insufficient unused quota for cpu in flavor tas-default, 1 more needed. Pending the preemption of 1 workload(s)").
+					Obj(),
+				utiltesting.MakeEventRecord("default", "high-other", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).
+					Message("couldn't assign flavors to pod set one: insufficient unused quota for cpu in flavor tas-default, 1 more needed").
+					Obj(),
+			},
+		},
+		// The other ClusterQueue's Workload holds rack r2, so only rack r1 needs
+		// the unmanaged Pod. Waiting for victim and the terminating Pod on x1 is
+		// enough there; bystander must not be preempted.
+		"workload waits for an evicted Workload and a terminating Pod instead of preempting another Workload while a lower-priority unmanaged Pod holds a node": {
+			nodes: []corev1.Node{
+				*unmanagedRackNode.Clone().Obj(),
+				*unmanagedRackNode.Clone().Name("x2").Label(corev1.LabelHostname, "x2").Obj(),
+				*unmanagedRackNode.Clone().Name("x3").Label(corev1.LabelHostname, "x3").Obj(),
+				*unmanagedRackNode.Clone().Name("x4").Label(corev1.LabelHostname, "x4").Obj(),
+				*unmanagedRackNode.Clone().Name("y1").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "y1").Obj(),
+				*unmanagedRackNode.Clone().Name("y2").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "y2").Obj(),
+				*unmanagedRackNode.Clone().Name("y3").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "y3").Obj(),
+			},
+			tasPods: []corev1.Pod{
+				*preemptedPod.Clone().Name("gone-pod").UID("gone-pod-uid").Annotation(kueue.WorkloadAnnotation, "gone").Obj(),
+				*unmanagedPod.Clone().Obj(),
+			},
+			topologies:      []kueue.Topology{defaultTwoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASTwoLevelFlavor},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("tas-main").
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "4").Obj()).
+					Obj(),
+				*utiltestingapi.MakeClusterQueue("tas-other").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "3").Obj()).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("victim", "default").UID("victim-uid").Queue("tas-main").Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").Count(1).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x3"}, 1).Obj()).Obj()).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted",
+						Message: "Preempted to accommodate a workload", LastTransitionTime: metav1.NewTime(now)}).
+					Condition(metav1.Condition{Type: kueue.WorkloadPreempted, Status: metav1.ConditionTrue, Reason: "InClusterQueue",
+						Message: "Preempted to accommodate a workload", LastTransitionTime: metav1.NewTime(now)}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("bystander", "default").UID("bystander-uid").Queue("tas-main").Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").Count(1).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x4"}, 1).Obj()).Obj()).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("other", "default").UID("other-uid").Queue("tas-other").Priority(1000).
+					PodSets(*utiltestingapi.MakePodSet("one", 3).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-other").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "3").Count(3).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y1"}, 1).Obj()).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y2"}, 1).Obj()).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y3"}, 1).Obj()).Obj()).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*highWorkload.Clone().
+					PodSets(*utiltestingapi.MakePodSet("one", 3).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/high"}},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).
+					Message("Workload will fit after bound Pods from released TAS reservations terminate or are deleted").Obj(),
+			},
+		},
+		// Rack r2 holds a Workload that high could preempt. Rack r1 fits high
+		// once victim and the terminating Pod on x1 are gone and kube-scheduler
+		// preempts the unmanaged Pod, so high waits instead of preempting.
+		"workload waits for an evicted Workload and a terminating Pod even when it could preempt a Workload in another rack, while a lower-priority unmanaged Pod holds a node": {
+			nodes: []corev1.Node{
+				*unmanagedRackNode.Clone().Obj(),
+				*unmanagedRackNode.Clone().Name("x2").Label(corev1.LabelHostname, "x2").Obj(),
+				*unmanagedRackNode.Clone().Name("x3").Label(corev1.LabelHostname, "x3").Obj(),
+				*unmanagedRackNode.Clone().Name("y1").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "y1").Obj(),
+				*unmanagedRackNode.Clone().Name("y2").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "y2").Obj(),
+				*unmanagedRackNode.Clone().Name("y3").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "y3").Obj(),
+			},
+			tasPods: []corev1.Pod{
+				*preemptedPod.Clone().Name("gone-pod").UID("gone-pod-uid").Annotation(kueue.WorkloadAnnotation, "gone").Obj(),
+				*unmanagedPod.Clone().Obj(),
+			},
+			topologies:      []kueue.Topology{defaultTwoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASTwoLevelFlavor},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("tas-main").
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "6").Obj()).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("victim", "default").UID("victim-uid").Queue("tas-main").Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").Count(1).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x3"}, 1).Obj()).Obj()).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted",
+						Message: "Preempted to accommodate a workload", LastTransitionTime: metav1.NewTime(now)}).
+					Condition(metav1.Condition{Type: kueue.WorkloadPreempted, Status: metav1.ConditionTrue, Reason: "InClusterQueue",
+						Message: "Preempted to accommodate a workload", LastTransitionTime: metav1.NewTime(now)}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("bystander", "default").UID("bystander-uid").Queue("tas-main").Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("one", 3).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "3").Count(3).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y1"}, 1).Obj()).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y2"}, 1).Obj()).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y3"}, 1).Obj()).Obj()).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*highWorkload.Clone().
+					PodSets(*utiltestingapi.MakePodSet("one", 3).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/high"}},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).
+					Message("Workload will fit after bound Pods from released TAS reservations terminate or are deleted").Obj(),
+			},
+		},
+		// high preempts the Workload in rack r2, since waiting cannot free rack r1.
+		// late cannot preempt the unmanaged Pod, so it fits in rack r1 only if
+		// high's plan leaves that Pod omitted.
+		"workload preempts a Workload in another rack and does not leave a lower-priority unmanaged Pod omitted when waiting is not enough": {
+			nodes: []corev1.Node{
+				*unmanagedRackNode.Clone().Obj(),
+				*unmanagedRackNode.Clone().Name("x2").Label(corev1.LabelHostname, "x2").Obj(),
+				*unmanagedRackNode.Clone().Name("x3").Label(corev1.LabelHostname, "x3").Obj(),
+				*unmanagedRackNode.Clone().Name("y1").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "y1").Obj(),
+				*unmanagedRackNode.Clone().Name("y2").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "y2").Obj(),
+				*unmanagedRackNode.Clone().Name("y3").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "y3").Obj(),
+			},
+			tasPods:         []corev1.Pod{*unmanagedPod.Clone().Obj()},
+			topologies:      []kueue.Topology{defaultTwoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASTwoLevelFlavor},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("tas-main").
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "5").Obj()).
+					Obj(),
+				*utiltestingapi.MakeClusterQueue("tas-other").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "3").Obj()).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("bystander", "default").UID("bystander-uid").Queue("tas-main").Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("one", 3).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "3").Count(3).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y1"}, 1).Obj()).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y2"}, 1).Obj()).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y3"}, 1).Obj()).Obj()).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*highWorkload.Clone().
+					PodSets(*utiltestingapi.MakePodSet("one", 3).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+				*utiltestingapi.MakeWorkload("late", "default").UID("late-uid").Queue("tas-other").Priority(-100).
+					PodSets(*utiltestingapi.MakePodSet("one", 3).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Priority(-100).Obj()).
+					Obj(),
+			},
+			wantLeft:             map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/high"}},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{"tas-other": {"default/late"}},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "bystander", "EvictedDueToPreempted", corev1.EventTypeNormal).
+					Message("Preempted to accommodate a workload (UID: high-uid, JobUID: high-job-uid) due to prioritization in the ClusterQueue; preemptor path: /tas-main; preemptee path: /tas-main").
+					Obj(),
+				utiltesting.MakeEventRecord("default", "bystander", "Preempted", corev1.EventTypeNormal).
+					Message("Preempted to accommodate a workload (UID: high-uid, JobUID: high-job-uid) due to prioritization in the ClusterQueue; preemptor path: /tas-main; preemptee path: /tas-main; preemptor effective priority: 100 (base: 100, boost: 0); preemptee effective priority: 0 (base: 0, boost: 0)").
+					Obj(),
+				utiltesting.MakeEventRecord("default", "high", "PreemptedWorkload", corev1.EventTypeNormal).
+					Message("Preempted workload default/bystander (UID: bystander-uid) in ClusterQueue tas-main; preemptor effective priority: 100 (base: 100, boost: 0); preemptee effective priority: 0 (base: 0, boost: 0)").
+					Obj(),
+				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).
+					Message("couldn't assign flavors to pod set one: insufficient unused quota for cpu in flavor tas-default, 1 more needed. Pending the preemption of 1 workload(s)").
+					Obj(),
+				utiltesting.MakeEventRecord("default", "late", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).
+					Message(`couldn't assign flavors to pod set one: topology "tas-two-level" allows to fit only 2 out of 3 pod(s); all pods must fit in a single "cloud.provider.com/rack" topology domain. Total nodes: 6; excluded: resource "cpu": 4`).
+					Obj(),
+			},
+		},
+		// high can only fit in rack r2, held by a Workload it cannot preempt. late
+		// cannot preempt the unmanaged Pod, so it fits only if the planner leaves
+		// that Pod omitted after high's search.
+		"a Workload with no preemption target does not leave a lower-priority unmanaged Pod omitted for later Workloads": {
+			nodes: []corev1.Node{
+				*unmanagedRackNode.Clone().Obj(),
+				*unmanagedRackNode.Clone().Name("x2").Label(corev1.LabelHostname, "x2").Obj(),
+				*unmanagedRackNode.Clone().Name("y1").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "y1").Obj(),
+				*unmanagedRackNode.Clone().Name("y2").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "y2").Obj(),
+				*unmanagedRackNode.Clone().Name("y3").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "y3").Obj(),
+			},
+			tasPods:         []corev1.Pod{*unmanagedPod.Clone().Obj()},
+			topologies:      []kueue.Topology{defaultTwoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASTwoLevelFlavor},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("tas-main").
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "3").Obj()).
+					Obj(),
+				*utiltestingapi.MakeClusterQueue("tas-third").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "3").Obj()).
+					Obj(),
+				*utiltestingapi.MakeClusterQueue("tas-other").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("blocker", "default").UID("blocker-uid").Queue("tas-main").Priority(200).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").Count(1).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).Obj()).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("other", "default").UID("other-uid").Queue("tas-third").Priority(1000).
+					PodSets(*utiltestingapi.MakePodSet("one", 3).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-third").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "3").Count(3).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y1"}, 1).Obj()).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y2"}, 1).Obj()).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y3"}, 1).Obj()).Obj()).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*highWorkload.Clone().
+					PodSets(*utiltestingapi.MakePodSet("one", 3).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+				*utiltestingapi.MakeWorkload("late", "default").UID("late-uid").Queue("tas-other").Priority(-100).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).RequiredTopologyRequest(tasRackLabel).Request(corev1.ResourceCPU, "1").Priority(-100).Obj()).
+					Obj(),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"tas-main":  {"default/high"},
+				"tas-other": {"default/late"},
+			},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).
+					Message("couldn't assign flavors to pod set one: insufficient unused quota for cpu in flavor tas-default, 1 more needed").
+					Obj(),
+				utiltesting.MakeEventRecord("default", "late", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).
+					Message(`couldn't assign flavors to pod set one: topology "tas-two-level" doesn't allow to fit any of 1 pod(s); all pods must fit in a single "cloud.provider.com/rack" topology domain. Total nodes: 5; excluded: resource "cpu": 5`).
+					Obj(),
+			},
+		},
+		"quota preemption with a lower-priority unmanaged Pod; residual accounting disabled": {
+			nodes:           unmanagedRackNodes,
+			tasPods:         []corev1.Pod{*unmanagedPod.Clone().Obj()},
+			topologies:      []kueue.Topology{defaultTwoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASTwoLevelFlavor},
+			clusterQueues:   []kueue.ClusterQueue{quotaAndUnmanagedPreemptionClusterQueue},
+			workloads:       []kueue.Workload{*lowWorkload.Clone().Obj(), *highWorkload.Clone().Obj()},
+			featureGates:    map[featuregate.Feature]bool{features.TASResidualPodAccounting: false},
+			wantLeft:        map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/high"}},
+			wantEvents:      quotaAndUnmanagedPreemptionEvents,
+		},
 		"workload waits when a recovered node still holds a terminating pod left by failed-node replacement": {
 			nodes:           replacementNodes,
 			tasPods:         []corev1.Pod{*replacedPod.Obj()},
@@ -6587,6 +7072,7 @@ func TestScheduleForTAS(t *testing.T) {
 			},
 		},
 	}
+	maps.Copy(cases, unmanagedPodPreemptionCases())
 	runScheduleForTASCases(t, queues, now, cases)
 }
 
@@ -8484,6 +8970,100 @@ func TestScheduleForTASPreemption(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "low-priority", "Preempted", "Normal").Obj(),
 				utiltesting.MakeEventRecord("default", "high-priority", "PreemptedWorkload", "Normal").Obj(),
 				utiltesting.MakeEventRecord("default", "high-priority", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, "Warning").Obj(),
+			},
+			featureGates: map[featuregate.Feature]bool{
+				features.TopologyAwareScheduling: false,
+			},
+		},
+		"TAS disabled, a Workload without preemption candidates keeps waiting for quota even with ResourceFlavor topologyName": {
+			nodes:           defaultSingleNode,
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("tas-main").
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+						Resource(corev1.ResourceCPU, "3").
+						Resource(corev1.ResourceMemory, "3Gi").Obj()).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("high-priority", "default").
+					Queue("tas-main").
+					Priority(2).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						Request(corev1.ResourceCPU, "3").
+						Obj()).
+					Obj(),
+				*utiltestingapi.MakeWorkload("highest-priority", "default").
+					Queue("tas-main").
+					Priority(3).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("tas-main").
+							PodSets(utiltestingapi.MakePodSetAssignment("main").
+								Assignment(corev1.ResourceCPU, "tas-default", "3").
+								Obj()).
+							Obj(),
+						now,
+					).
+					AdmittedAt(true, now).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						Request(corev1.ResourceCPU, "3").
+						Obj()).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("high-priority", "default").
+					Queue("tas-main").
+					Priority(2).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						Request(corev1.ResourceCPU, "3").
+						Obj()).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+						Message:            "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor tas-default, 3 more needed",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{
+						Name: "main",
+						Resources: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("3"),
+						},
+					}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("highest-priority", "default").
+					Queue("tas-main").
+					Priority(3).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("tas-main").
+							PodSets(utiltestingapi.MakePodSetAssignment("main").
+								Assignment(corev1.ResourceCPU, "tas-default", "3").
+								Obj()).
+							Obj(),
+						now,
+					).
+					AdmittedAt(true, now).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						Request(corev1.ResourceCPU, "3").
+						Obj()).
+					Obj(),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"tas-main": {"default/high-priority"},
+			},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "high-priority", kueue.WorkloadQuotaReservedReasonWaitingForQuota, "Warning").
+					Message("couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor tas-default, 3 more needed").
+					Obj(),
 			},
 			featureGates: map[featuregate.Feature]bool{
 				features.TopologyAwareScheduling: false,

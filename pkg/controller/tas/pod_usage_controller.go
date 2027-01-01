@@ -292,6 +292,9 @@ func podUsageChanged(oldPod, newPod *corev1.Pod) bool {
 		!reflect.DeepEqual(oldPod.OwnerReferences, newPod.OwnerReferences)) {
 		return true
 	}
+	if features.Enabled(features.TASResidualPodAccounting) && utiltas.IsUnmanagedTASPod(oldPod) != utiltas.IsUnmanagedTASPod(newPod) {
+		return true
+	}
 	if oldPod.Generation == newPod.Generation {
 		return false
 	}
