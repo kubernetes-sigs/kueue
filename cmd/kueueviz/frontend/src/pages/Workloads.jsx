@@ -39,12 +39,8 @@ import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
 import ErrorMessage from "../components/ErrorMessage";
 import ViewYamlButton from "../components/ViewYamlButton";
-import {
-  getPreemptionReason,
-  getWorkloadStatus,
-  hasTrueCondition,
-  podCount,
-} from "../utils/workloadStatus";
+import { hasTrueCondition } from "../utils/conditions";
+import { getPreemptionReason, getWorkloadStatus, podCount } from "../utils/workloadStatus";
 import { WorkloadConditionType } from "../types";
 
 const Workloads = () => {

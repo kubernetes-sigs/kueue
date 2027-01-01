@@ -45,6 +45,7 @@ import "../App.css";
 import { AccessTime, CheckCircle } from "@mui/icons-material";
 import ErrorMessage, { errorToString } from "../components/ErrorMessage";
 import UsageBar, { aggregateResourceForQueue, discoverResourceNames } from "../components/UsageBar";
+import { hasTrueCondition } from "../utils/conditions";
 import { podCount } from "../utils/workloadStatus";
 import { WorkloadConditionType } from "../types";
 
@@ -133,12 +134,8 @@ const DashboardView = () => {
   const totalCount = pagination?.totalCount ?? workloads.length;
   const finishedCount =
     kueueData?.workloads?.finishedCount ??
-    workloads.filter((workload) =>
-      workload.status?.conditions?.some(
-        (condition) =>
-          condition.type === WorkloadConditionType.Finished && condition.status === "True"
-      )
-    ).length;
+    workloads.filter((workload) => hasTrueCondition(workload, WorkloadConditionType.Finished))
+      .length;
 
   const showPage = (index) => {
     setPage(index);
@@ -427,11 +424,7 @@ const DashboardView = () => {
                 const preemptedCondition = workload.status?.conditions?.find(
                   (cond) => cond.reason === "Preempted" && cond.status === "True"
                 );
-                // Determine Finished status
-                const finishedCondition = workload.status?.conditions?.find(
-                  (cond) => cond.type === WorkloadConditionType.Finished && cond.status === "True"
-                );
-                const statusIcon = finishedCondition ? (
+                const statusIcon = hasTrueCondition(workload, WorkloadConditionType.Finished) ? (
                   <CheckCircle style={{ color: "green" }} />
                 ) : (
                   <AccessTime style={{ color: "orange" }} />

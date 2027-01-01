@@ -203,10 +203,11 @@ describe("Dashboard page", () => {
     expect(screen.getByText("26–50 of 51")).toBeVisible();
   });
 
-  it("counts local queues, workloads and finished workloads", () => {
+  it("falls back to counting finished workload conditions", () => {
     renderDashboard(
       payload({
         queues: [{}, {}],
+        finishedCount: null,
         workloads: [
           dashWorkload("ns-a", "a"),
           dashWorkload("ns-a", "b", {
