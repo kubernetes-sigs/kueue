@@ -2820,6 +2820,10 @@ func (r *JobReconciler) reconcilePodsReadyCondition(ctx context.Context, job Gen
 		log.V(5).Info("No update for PodsReady condition")
 		return false, nil
 	}
+	if !workload.IsAdmitted(wl) && apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady) == nil {
+		log.V(5).Info("Workload is not admitted yet, the scheduler sets the PodsReady condition when it reserves the quota")
+		return false, nil
+	}
 	var prevPodsReadyReason string
 	var prevPodsReadyTransitionTime time.Time
 	if prevCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady); prevCond != nil {

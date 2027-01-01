@@ -6994,6 +6994,7 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 					}
 
 					defaultWorkloadCmpOpts := cmp.Options{
+						ignoreInitialPodsReady,
 						cmpEquateEmpty,
 						cmpopts.IgnoreFields(kueue.Workload{}, "ObjectMeta.ResourceVersion"),
 					}

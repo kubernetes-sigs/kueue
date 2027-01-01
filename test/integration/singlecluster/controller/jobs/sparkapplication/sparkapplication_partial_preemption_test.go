@@ -66,6 +66,8 @@ var _ = ginkgo.Describe("SparkApplication partial preemption", ginkgo.Label("job
 	ginkgo.BeforeEach(func() {
 		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesForSparkApplication, true)
 		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PartialPreemption, true)
+		// No controller tracks PodsReady here, so turn it off in the scheduler too.
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DisableWaitForPodsReady, true)
 		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(false))
 
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "spark-partial-preemption-")

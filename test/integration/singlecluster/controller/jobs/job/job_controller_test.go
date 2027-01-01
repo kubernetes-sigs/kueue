@@ -4461,7 +4461,7 @@ var _ = ginkgo.Describe("Job controller interacting with Workload controller whe
 						Obj()).
 					Obj()
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-			integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			integration.SetQuotaReservationWithPodsReady(ctx, k8sClient, wlKey, admission)
 			integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
 
 			ginkgo.By("checking the workload is requeued")
@@ -4505,7 +4505,7 @@ var _ = ginkgo.Describe("Job controller interacting with Workload controller whe
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("re-admit the workload to exceed the backoffLimitCount")
-			integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			integration.SetQuotaReservationWithPodsReady(ctx, k8sClient, wlKey, admission)
 			integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
 
 			ginkgo.By("checking the workload is evicted by deactivated due to PodsReadyTimeout")
@@ -6631,7 +6631,7 @@ var _ = ginkgo.Describe("Job controller with ObjectRetentionPolicies", func() {
 					Obj()
 
 				ginkgo.By("Admitting the Workload", func() {
-					integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+					integration.SetQuotaReservationWithPodsReady(ctx, k8sClient, wlKey, admission)
 					integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
 				})
 
@@ -6677,7 +6677,7 @@ var _ = ginkgo.Describe("Job controller with ObjectRetentionPolicies", func() {
 				})
 
 				ginkgo.By("re-admit the workload to exceed the backoffLimitCount", func() {
-					integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+					integration.SetQuotaReservationWithPodsReady(ctx, k8sClient, wlKey, admission)
 					integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
 				})
 
@@ -6729,7 +6729,7 @@ var _ = ginkgo.Describe("Job controller with ObjectRetentionPolicies", func() {
 					Obj()
 
 				ginkgo.By("Admitting the Workload", func() {
-					integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+					integration.SetQuotaReservationWithPodsReady(ctx, k8sClient, wlKey, admission)
 					integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
 				})
 
@@ -6775,7 +6775,7 @@ var _ = ginkgo.Describe("Job controller with ObjectRetentionPolicies", func() {
 				})
 
 				ginkgo.By("re-admit the workload to exceed the backoffLimitCount", func() {
-					integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+					integration.SetQuotaReservationWithPodsReady(ctx, k8sClient, wlKey, admission)
 					integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
 				})
 

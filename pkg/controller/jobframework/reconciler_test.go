@@ -3074,10 +3074,9 @@ func TestReconcileGenericJobWithWaitForPodsReady(t *testing.T) {
 			job:              (*job.Job)(elasticJob.Clone().Ready(1).Obj()),
 			wantPodCondition: &ready,
 		},
-		"pending slice without an admitted slice: PodsReady=False stays on the pending slice": {
-			workload:         elasticWorkload.Clone().PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).Obj(),
-			job:              (*job.Job)(elasticJob.Clone().Ready(0).Obj()),
-			wantPodCondition: &notReady,
+		"pending slice without an admitted slice: PodsReady is not set on the pending slice": {
+			workload: elasticWorkload.Clone().PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).Obj(),
+			job:      (*job.Job)(elasticJob.Clone().Ready(0).Obj()),
 		},
 		"non-admitted workload resets readiness without changing scheduling": {
 			features:         map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},

@@ -98,6 +98,8 @@ var _ = ginkgo.Describe("Job partial preemption", ginkgo.Ordered, ginkgo.Continu
 
 	ginkgo.BeforeAll(func() {
 		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PartialPreemption, true)
+		// The job controller runs without PodsReady tracking here, so turn it off in the scheduler too.
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DisableWaitForPodsReady, true)
 		fwk.StartManager(ctx, cfg, func(ctx context.Context, mgr manager.Manager) {
 			indexedClient = mgr.GetClient()
 			managerAndControllersSetup(false, true, nil)(ctx, mgr)

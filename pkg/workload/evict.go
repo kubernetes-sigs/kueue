@@ -249,6 +249,19 @@ func ReleaseQuotaAfterEviction(wl *kueue.Workload, evCond *metav1.Condition, req
 	return updated
 }
 
+// ResetPodsReadyCondition sets PodsReady=False/WaitForStart. Returns whether
+// any change was done.
+func ResetPodsReadyCondition(wl *kueue.Workload, now time.Time) bool {
+	return apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
+		Type:               kueue.WorkloadPodsReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             kueue.WorkloadWaitForStart,
+		Message:            PodsNotReadyMessage,
+		LastTransitionTime: metav1.NewTime(now),
+		ObservedGeneration: wl.Generation,
+	})
+}
+
 func prepareForEviction(w *kueue.Workload, now time.Time, reason, message string) {
 	SetEvictedCondition(w, now, reason, message)
 	resetClusterNomination(w)
