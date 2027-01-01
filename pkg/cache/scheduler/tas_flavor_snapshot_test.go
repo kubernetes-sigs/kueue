@@ -4181,3 +4181,57 @@ func TestFits(t *testing.T) {
 		}
 	}
 }
+
+func TestTopologyLevelsClonesAndOmitsVirtualHostname(t *testing.T) {
+	snapshot := &TASFlavorSnapshot{
+		topologyTree: &topologyTree{levelKeys: []string{"block", corev1.LabelHostname}, virtualHostname: true},
+	}
+	got := snapshot.TopologyLevels()
+	if len(got) != 1 || got[0] != "block" {
+		t.Fatalf("expected only the published topology level, got %v", got)
+	}
+	got[0] = "mutated"
+	if snapshot.levelKeys[0] != "block" {
+		t.Fatalf("returned levels share the snapshot backing array: %v", snapshot.levelKeys)
+	}
+
+	snapshot.virtualHostname = false
+	got = snapshot.TopologyLevels()
+	if len(got) != 2 {
+		t.Fatalf("expected all topology levels, got %v", got)
+	}
+	got[0] = "mutated-again"
+	if snapshot.levelKeys[0] != "block" {
+		t.Fatalf("cloned levels share the snapshot backing array: %v", snapshot.levelKeys)
+	}
+}
+
+func TestRepeatedTopologyValues(t *testing.T) {
+	cases := map[string]struct {
+		nodes []*corev1.Node
+		want  map[string]bool
+	}{
+		"rack values repeat across blocks": {
+			nodes: []*corev1.Node{
+				node.MakeNode("node-1").Label("block", "block-1").Label("rack", "rack-1").Obj(),
+				node.MakeNode("node-2").Label("block", "block-2").Label("rack", "rack-1").Obj(),
+			},
+			want: map[string]bool{"rack": true},
+		},
+		"rack values are unique": {
+			nodes: []*corev1.Node{
+				node.MakeNode("node-1").Label("block", "block-1").Label("rack", "rack-1").Obj(),
+				node.MakeNode("node-2").Label("block", "block-1").Label("rack", "rack-2").Obj(),
+			},
+			want: map[string]bool{},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			snapshot := &TASFlavorSnapshot{topologyTree: newTopologyTree([]string{"block", "rack"}, tc.nodes, 0)}
+			if diff := cmp.Diff(tc.want, snapshot.RepeatedTopologyValues()); diff != "" {
+				t.Errorf("RepeatedTopologyValues mismatch (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
