@@ -1313,6 +1313,32 @@ func TestCohortAdmittedWorkloadsFollowHierarchyChanges(t *testing.T) {
 			want:        map[kueue.CohortReference]int{"a": 0, "x": 3, "y": 3},
 			wantNoGauge: []kueue.CohortReference{"a"},
 		},
+		"idle cluster queue added to a nested cohort": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("child").Parent("root").Obj(),
+			},
+			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("child").Obj()},
+			change: func(t *testing.T, _ logr.Logger, cache *Cache) {
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("child").Parent("root").Obj()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: map[kueue.CohortReference]int{"child": 0, "root": 0},
+		},
+		"idle cluster queue added to a cohort cycle": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("a").Parent("b").Obj(),
+				utiltestingapi.MakeCohort("b").Parent("a").Obj(),
+			},
+			change: func(t *testing.T, _ logr.Logger, cache *Cache) {
+				if err := cache.AddClusterQueue(t.Context(), cq1.Clone().Cohort("a").Obj()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want:        map[kueue.CohortReference]int{"a": 0, "b": 0},
+			wantNoGauge: []kueue.CohortReference{"a", "b"},
+		},
 		"without custom labels the single series stays the cohort count": {
 			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
 			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Obj(), cq2.Clone().Cohort("a").Obj()},

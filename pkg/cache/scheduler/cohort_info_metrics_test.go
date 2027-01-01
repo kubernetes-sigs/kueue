@@ -273,8 +273,8 @@ func TestAddOrUpdateCohortUnchangedKeepsGeneration(t *testing.T) {
 	if err := cache.AddOrUpdateCohort(cohort.Obj()); err != nil {
 		t.Fatal(err)
 	}
-	if cq.AllocatableResourceGeneration != generation {
-		t.Errorf("AllocatableResourceGeneration moved from %d to %d for an unchanged Cohort", generation, cq.AllocatableResourceGeneration)
+	if diff := cmp.Diff(generation, cq.AllocatableResourceGeneration); diff != "" {
+		t.Errorf("Unexpected AllocatableResourceGeneration for an unchanged Cohort (-want,+got):\n%s", diff)
 	}
 	if cache.hm.Cohort("implicit") != parent {
 		t.Error("The implicit parent was recreated for an unchanged Cohort")

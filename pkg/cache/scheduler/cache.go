@@ -557,6 +557,10 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 		}
 	}
 
+	// Without admitted Workloads, nothing else creates the series of this ClusterQueue.
+	if parent := cqImpl.Parent(); parent != nil && !hierarchy.HasCycle(parent) {
+		cqImpl.reportCohortSubtreeAdmittedActiveWorkloads()
+	}
 	parentCohort, rootCohort := cqImpl.parentAndRootCohort()
 	c.recordCQInfo(cqImpl, parentCohort, rootCohort)
 
