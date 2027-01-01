@@ -11,6 +11,28 @@
     The annotation value is a comma-separated list of 1 or more gate names and can only be added during Job
     creation. After creation, the annotation may only be deleted or modified to remove 1 or more gates.
 
+- key: kueue.x-k8s.io/admitted-priority-class-name
+  type: Label
+  example: '`kueue.x-k8s.io/admitted-priority-class-name: "high-priority"`'
+  used_on: |
+    Pods.
+  description: |
+    When Kueue starts a Job for an admitted Workload, this label records the name
+    from the Workload's `spec.priorityClassRef` on its pod templates or managed Pods.
+    The reference can identify a WorkloadPriorityClass or a Kubernetes PriorityClass.
+    It can be used, for example, to aggregate resource usage by priority class.
+
+    The label holds the class the Workload was admitted with. Running Pods keep it
+    when the Workload's WorkloadPriorityClass changes later.
+
+    This label is beta-level since v0.22 and enabled by default. It can be disabled
+    with the `AssignWorkloadPriorityClassLabelForPods` feature gate.
+  warning: |
+    This label is added only if the priority class reference has a non-empty name
+    that is a valid label value. Names longer than 63 characters are skipped;
+    dots are allowed. For limitations see Kubernetes
+    [documentation](https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#syntax-and-character-set).
+
 - key: kueue.x-k8s.io/cluster-queue-name
   type: Label
   example: '`kueue.x-k8s.io/cluster-queue-name: "my-cluster-queue"`'
