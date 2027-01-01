@@ -2932,7 +2932,13 @@ func (r *WorkloadReconciler) getQueueBlocker(wl *kueue.Workload, lqExists, lqAct
 		cqName, _ := r.queues.ClusterQueueForWorkload(wl)
 		return kueue.WorkloadQuotaReservedReasonMisconfigured, fmt.Sprintf("ClusterQueue %s doesn't exist", cqName)
 	case !r.cache.ClusterQueueActive(kueue.ClusterQueueReference(cq.Name)):
-		return kueue.WorkloadQuotaReservedReasonSuspended, fmt.Sprintf("ClusterQueue %s is inactive", cq.Name)
+		// Suspended is only for a StopPolicy. A ClusterQueue is also inactive when,
+		// for example, a ResourceFlavor or AdmissionCheck it uses is missing.
+		reason := kueue.WorkloadQuotaReservedReasonMisconfigured
+		if ptr.Deref(cq.Spec.StopPolicy, kueue.None) != kueue.None {
+			reason = kueue.WorkloadQuotaReservedReasonSuspended
+		}
+		return reason, fmt.Sprintf("ClusterQueue %s is inactive", cq.Name)
 	default:
 		return "", ""
 	}
