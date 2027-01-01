@@ -5936,6 +5936,36 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						))
 					})
 				})
+				ginkgo.It("place the workers evenly on racks when slices are required on the preferred level", func() {
+					var wl1 *kueue.Workload
+
+					ginkgo.By("creating a workload", func() {
+						wl1 = utiltestingapi.MakeWorkload("wl1", ns.Name).
+							PodSets(*utiltestingapi.MakePodSet("worker", 32).
+								PreferredTopologyRequest(utiltesting.DefaultRackTopologyLevel).
+								SliceRequiredTopologyRequest(utiltesting.DefaultRackTopologyLevel).
+								SliceSizeTopologyRequest(4).
+								Obj()).
+							Queue(kueue.LocalQueueName(localQueue.Name)).Request("nvidia.com/gpu", "1").Obj()
+						behavioral.MustCreate(ctx, k8sClient, wl1)
+					})
+
+					ginkgo.By("verify the workload is admitted with 16 pods on each rack", func() {
+						behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl1)
+						gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), wl1)).To(gomega.Succeed())
+						gomega.Expect(wl1.Status.Admission.PodSetAssignments[0].TopologyAssignment).Should(gomega.BeComparableTo(
+							utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+								Levels: []string{corev1.LabelHostname},
+								Domains: []utiltas.TopologyDomainAssignment{
+									{Count: 12, Values: []string{"x1"}},
+									{Count: 4, Values: []string{"x2"}},
+									{Count: 10, Values: []string{"x3"}},
+									{Count: 6, Values: []string{"x4"}},
+								},
+							}),
+						))
+					})
+				})
 				ginkgo.It("place the leader and workers evenly on selected nodes", func() {
 					var wl1 *kueue.Workload
 
