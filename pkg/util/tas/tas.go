@@ -224,3 +224,9 @@ func OutermostSliceSize(tr *kueue.PodSetTopologyRequest) int32 {
 	}
 	return max(constraints[0].Size, 0)
 }
+
+// HasMultiPodSlices reports whether the PodSet places its Pods in slices of more than one Pod.
+// The topology ungater then keeps whole slices when the PodSet shrinks.
+func HasMultiPodSlices(tr *kueue.PodSetTopologyRequest) bool {
+	return OutermostSliceSize(tr) > 1
+}
