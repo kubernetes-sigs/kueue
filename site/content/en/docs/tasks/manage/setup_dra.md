@@ -392,10 +392,11 @@ consumes a counter set or counter that no slice of the pool publishes in
 `sharedCounters`. Raise the Kueue log verbosity to 4 to see which pools are
 skipped and why.
 
-**Workload rejected with "no consumesCounters entry for counter"**: The
-devices in `ResourceSlice` objects do not have a `consumesCounters` entry
-matching the `name` configured in `sources[].counter.name`. Verify the
-counter name matches what your DRA driver publishes (see step 1).
+**Workload pending with "no consumesCounters entry for counter"**: If any
+matched device lacks a `consumesCounters` entry for `sources[].counter.name`,
+the Workload stays pending even if other matched devices report that counter.
+Kueue retries with backoff. Verify that the DRA
+driver publishes the configured counter for every matched device (see step 1).
 
 **Kueue fails to start with "CEL compilation failed"**: The `deviceSelector`
 CEL expression has a syntax or type error. Check the expression against the

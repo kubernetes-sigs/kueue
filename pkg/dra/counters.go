@@ -19,11 +19,13 @@ package dra
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	dracel "k8s.io/dynamic-resource-allocation/cel"
 	"k8s.io/klog/v2"
@@ -88,10 +90,11 @@ func GetCounterResourcesForWorkload(
 				}
 
 				deviceClassRef := klog.KRef("", req.Exactly.DeviceClassName)
-				for _, cc := range counterConfigs {
+				for _, sources := range groupCounterSources(counterConfigs) {
+					cc := sources[0]
 					log.V(5).Info("Processing counter charge", "podSet", ps.Name, "deviceClass", deviceClassRef, "resource", cc.quotaResource, "count", req.Exactly.Count)
 
-					charges, errs := processCounterCharge(ctx, sliceCache, &cc, cc.quotaResource, classSelectors, requestSelectors, req.Exactly.Count, reqPath)
+					charges, errs := processCounterCharge(ctx, sliceCache, sources, classSelectors, requestSelectors, req.Exactly.Count, reqPath)
 					if len(errs) > 0 {
 						allErrs = append(allErrs, errs...)
 						return nil, allErrs
@@ -138,6 +141,17 @@ func prepareDeviceSelectors(
 	return classSelectors, requestSelectors, nil
 }
 
+type counterDeviceID struct {
+	driver DriverReference
+	pool   string
+	name   string
+}
+
+type matchedCounterDevice struct {
+	pool   string
+	device resourcev1.Device
+}
+
 // matchDevicesForSource compiles a source config's deviceSelector, lists
 // ResourceSlices for its driver, and returns matching devices.
 func matchDevicesForSource(
@@ -149,6 +163,26 @@ func matchDevicesForSource(
 	requestSelectors []dracel.CompilationResult,
 	reqPath *field.Path,
 ) ([]resourcev1.Device, field.ErrorList) {
+	matched, errs := matchCounterDevicesForSource(ctx, sliceCache, driver, deviceSelector, classSelectors, requestSelectors, reqPath)
+	if len(errs) > 0 {
+		return nil, errs
+	}
+	devices := make([]resourcev1.Device, len(matched))
+	for i := range matched {
+		devices[i] = matched[i].device
+	}
+	return devices, nil
+}
+
+func matchCounterDevicesForSource(
+	ctx context.Context,
+	sliceCache *ResourceSliceCache,
+	driver DriverReference,
+	deviceSelector resourcev1.DeviceSelector,
+	classSelectors []dracel.CompilationResult,
+	requestSelectors []dracel.CompilationResult,
+	reqPath *field.Path,
+) ([]matchedCounterDevice, field.ErrorList) {
 	log := ctrl.LoggerFrom(ctx)
 
 	selectorSelectors, compErrs := compileCELSelectors(
@@ -185,11 +219,28 @@ func safeChargeValue(log logr.Logger, value resource.Quantity, driver, dimension
 	return intVal
 }
 
+// Sources for the same quota resource belong to one logical mapping. Within a
+// mapping, sources for the same driver sum additively, while different drivers
+// are alternatives and Kueue charges the highest per-driver total.
+func groupCounterSources(configs []deviceClassCounterConfig) [][]deviceClassCounterConfig {
+	var groups [][]deviceClassCounterConfig
+	for _, cfg := range configs {
+		i := slices.IndexFunc(groups, func(group []deviceClassCounterConfig) bool {
+			return group[0].quotaResource == cfg.quotaResource
+		})
+		if i < 0 {
+			groups = append(groups, []deviceClassCounterConfig{cfg})
+		} else {
+			groups[i] = append(groups[i], cfg)
+		}
+	}
+	return groups
+}
+
 func processCounterCharge(
 	ctx context.Context,
 	sliceCache *ResourceSliceCache,
-	counterConfig *deviceClassCounterConfig,
-	quotaResource corev1.ResourceName,
+	sources []deviceClassCounterConfig,
 	classSelectors []dracel.CompilationResult,
 	requestSelectors []dracel.CompilationResult,
 	count int64,
@@ -197,31 +248,86 @@ func processCounterCharge(
 ) (corev1.ResourceList, field.ErrorList) {
 	log := ctrl.LoggerFrom(ctx)
 
-	matched, errs := matchDevicesForSource(ctx, sliceCache, counterConfig.driver, counterConfig.deviceSelector, classSelectors, requestSelectors, reqPath)
-	if len(errs) > 0 {
-		return nil, errs
-	}
-	log.V(5).Info("Matched devices for counter charge", "matched", len(matched), "requested", count)
+	seenDevices := sets.New[counterDeviceID]()
+	driverTotals := make(map[DriverReference]int64)
+	driverFormats := make(map[DriverReference]resource.Format)
+	var missingCounterErr *field.Error
 
-	if int64(len(matched)) < count {
+	for _, source := range sources {
+		devices, errs := matchCounterDevicesForSource(ctx, sliceCache, source.driver, source.deviceSelector, classSelectors, requestSelectors, reqPath)
+		if len(errs) > 0 {
+			return nil, errs
+		}
+		if len(devices) == 0 {
+			continue
+		}
+		var sourceMax resource.Quantity
+		sourceHasValue := false
+		for i := range devices {
+			d := &devices[i]
+			seenDevices.Insert(counterDeviceID{driver: source.driver, pool: d.pool, name: d.device.Name})
+			val, ok := maxCounterValue(&d.device, source.counterName)
+			if !ok {
+				if missingCounterErr == nil {
+					missingCounterErr = field.InternalError(
+						reqPath,
+						fmt.Errorf("matched devices have no consumesCounters entry for counter %q", source.counterName),
+					)
+				}
+				continue
+			}
+			if !sourceHasValue || val.Cmp(sourceMax) > 0 {
+				sourceMax = val
+				sourceHasValue = true
+			}
+		}
+		if sourceHasValue {
+			sourceCharge := safeChargeValue(log, sourceMax, string(source.driver), source.counterName, count)
+			driverTotals[source.driver] = utilmath.SaturatingAdd(driverTotals[source.driver], sourceCharge)
+			if _, exists := driverFormats[source.driver]; !exists {
+				driverFormats[source.driver] = sourceMax.Format
+			}
+		}
+	}
+	log.V(5).Info("Matched devices for counter charge", "matched", seenDevices.Len(), "requested", count)
+
+	if int64(seenDevices.Len()) < count {
 		// Cluster-state shortage: retryable until matching ResourceSlices appear.
 		return nil, field.ErrorList{field.InternalError(
 			reqPath,
 			fmt.Errorf("insufficient matching devices for counter driver: %d device(s) match but %d requested",
-				len(matched), count),
+				seenDevices.Len(), count),
 		)}
 	}
 
-	charges := computeCounterCharges(log, counterConfig, quotaResource, matched, count)
-	if len(charges) > 0 {
-		return charges, nil
+	// No consumesCounters yet on a matched device: retryable until ResourceSlices are updated.
+	if missingCounterErr != nil {
+		return nil, field.ErrorList{missingCounterErr}
 	}
 
-	// No consumesCounters yet on the matched devices: another cluster-state
-	// condition that can clear as ResourceSlices are updated, so retry with backoff.
+	if len(driverTotals) > 0 {
+		var maxCharge int64
+		var maxFormat resource.Format
+		hasDriver := false
+		for _, source := range sources {
+			charge, ok := driverTotals[source.driver]
+			if !ok {
+				continue
+			}
+			if !hasDriver || charge > maxCharge {
+				maxCharge = charge
+				maxFormat = driverFormats[source.driver]
+				hasDriver = true
+			}
+		}
+		return corev1.ResourceList{
+			sources[0].quotaResource: *resource.NewQuantity(maxCharge, maxFormat),
+		}, nil
+	}
+
 	return nil, field.ErrorList{field.InternalError(
 		reqPath,
-		fmt.Errorf("matched devices have no consumesCounters entry for counter %q", counterConfig.counterName),
+		fmt.Errorf("matched devices have no consumesCounters entry for quota resource %q", sources[0].quotaResource),
 	)}
 }
 
@@ -232,8 +338,8 @@ func matchDevicesWithSelectors(
 	classSelectors []dracel.CompilationResult,
 	requestSelectors []dracel.CompilationResult,
 	reqPath *field.Path,
-) ([]resourcev1.Device, field.ErrorList) {
-	var allMatched []resourcev1.Device
+) ([]matchedCounterDevice, field.ErrorList) {
+	var allMatched []matchedCounterDevice
 	for _, slice := range slices {
 		for i := range slice.Spec.Devices {
 			dev := &slice.Spec.Devices[i]
@@ -256,7 +362,7 @@ func matchDevicesWithSelectors(
 				continue
 			}
 			if requestMatch, err := evaluateSelectorsOnDevice(ctx, requestSelectors, celDev); requestMatch {
-				allMatched = append(allMatched, *dev)
+				allMatched = append(allMatched, matchedCounterDevice{pool: slice.Spec.Pool.Name, device: *dev})
 			} else if err != nil {
 				return nil, field.ErrorList{field.InternalError(reqPath, fmt.Errorf("CEL evaluation error in request selector for device %s: %w", dev.Name, err))}
 			}
@@ -266,32 +372,16 @@ func matchDevicesWithSelectors(
 	return allMatched, nil
 }
 
-func computeCounterCharges(
-	log logr.Logger,
-	counterConfig *deviceClassCounterConfig,
-	quotaResource corev1.ResourceName,
-	matched []resourcev1.Device,
-	count int64,
-) corev1.ResourceList {
+func maxCounterValue(dev *resourcev1.Device, counterName string) (resource.Quantity, bool) {
 	var maxValue resource.Quantity
 	found := false
-
-	for i := range matched {
-		dev := &matched[i]
-		for _, consumption := range dev.ConsumesCounters {
-			if v, ok := consumption.Counters[counterConfig.counterName]; ok {
-				if !found || v.Value.Cmp(maxValue) > 0 {
-					maxValue = v.Value.DeepCopy()
-					found = true
-				}
+	for _, consumption := range dev.ConsumesCounters {
+		if v, ok := consumption.Counters[counterName]; ok {
+			if !found || v.Value.Cmp(maxValue) > 0 {
+				maxValue = v.Value.DeepCopy()
+				found = true
 			}
 		}
 	}
-
-	if !found {
-		return nil
-	}
-
-	intVal := safeChargeValue(log, maxValue, string(counterConfig.driver), counterConfig.counterName, count)
-	return corev1.ResourceList{quotaResource: *resource.NewQuantity(intVal, maxValue.Format)}
+	return maxValue, found
 }

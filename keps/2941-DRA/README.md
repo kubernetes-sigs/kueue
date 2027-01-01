@@ -1792,7 +1792,10 @@ return matched device objects or do pool grouping:
    - Device has `consumesCounters` but `name` is not found: workload is
      marked inadmissible
    - Device has no `consumesCounters`: workload is marked inadmissible
-7. Uses the maximum consumption across matched devices as the per-device counter charge
+7. Uses the maximum consumption across matched devices as the per-device counter charge for
+   that source. Within a driver, charges from multiple sources mapping to the same quota
+   resource sum additively; across alternative drivers for the same quota resource, Kueue
+   charges the highest per-driver total.
 8. For requests with `count > 1`, multiplies per-device consumption by count
 
 Counter resources are injected through the existing `WithPreprocessedDRAResources` path.
@@ -1876,8 +1879,12 @@ borrowing only operates within the same resource.
 
 - At config load time: each counter source requires the `KueueDRAIntegrationPartitionableDevices`
   feature gate; each capacity source requires `KueueDRAIntegrationConsumableCapacity`.
-  A mapping can have several counter sources or several capacity sources, and their charges
-  sum into one quota resource (see [Consumable Capacity Validation](#validation-1)).
+  A mapping can have several counter sources or several capacity sources charging one quota
+  resource (see [Consumable Capacity Validation](#validation-1)). For counter mappings, multiple
+  sources for the same driver sum into that driver's charge, while sources across different
+  drivers represent alternatives and Kueue charges the highest per-driver total (for example,
+  if Driver A contributes `x=4` and `y=4` and Driver B contributes `memory=12`, the per-driver
+  totals are 8 and 12, and Kueue charges 12).
   Counter and capacity sources must not be mixed within the same mapping. Each source is validated for
   required fields (`name`, `driver`, `deviceSelector`). The `deviceSelector` CEL expression
   is compiled at config load time using the upstream `dracel` compiler to catch syntax
@@ -1890,8 +1897,9 @@ borrowing only operates within the same resource.
 - At runtime: no cross-validation between `name` and actual ResourceSlice counter
   names. This is consistent with how `deviceClassMappings` does not validate DeviceClass
   existence at config load time.
-- At runtime: for each source, at least the requested count of devices in the ResourceSlices
-  must match its driver and selector together with the DeviceClass and request selectors.
+- At runtime: across a mapping's sources, the combined count of distinct matched devices
+  (identified by driver, pool, and name) must be at least the requested count, and every matched
+  device on a non-empty source must expose that source's configured counter.
   Otherwise the Workload is not admitted, and Kueue retries it with backoff.
 - `KueueDRAIntegrationPartitionableDevices` requires `KueueDRAIntegration` to be enabled. Validated
   at startup in `pkg/config/validation.go`.
@@ -2162,8 +2170,8 @@ inadmissible workload requeuing. No new controller logic is needed.
 - At config load time: when a `capacity` source is present on a `deviceClassMappings`
   entry, the `KueueDRAIntegrationConsumableCapacity` feature gate must be enabled.
   Each source entry must be either a counter or a capacity source (not both). Multiple
-  counter sources or multiple capacity sources are allowed per mapping (summed into one
-  quota resource). Two sources with the same `(driver, name)` are rejected. Counter and
+  counter sources (summed per driver, with the maximum across alternative drivers) or multiple
+  capacity sources (summed into one quota resource) are allowed per mapping. Two sources with the same `(driver, name)` are rejected. Counter and
   capacity sources must not be mixed within the same mapping. Each source is validated for
   required fields (`name`, `driver`, `deviceSelector`). The `deviceSelector` CEL expression
   is compiled at config load time using the upstream `dracel` compiler to catch syntax and
@@ -2172,7 +2180,7 @@ inadmissible workload requeuing. No new controller logic is needed.
   This is consistent with how `deviceClassMappings` does not validate DeviceClass
   existence at config load time.
 - At runtime: each capacity source must match at least the requested count of devices in the
-  ResourceSlices, as for counter sources. Otherwise the Workload is not admitted, and Kueue
+  ResourceSlices. Otherwise the Workload is not admitted, and Kueue
   retries it with backoff.
 - `KueueDRAIntegrationConsumableCapacity` requires `KueueDRAIntegration` to be enabled.
   Validated at startup in `pkg/config/validation.go`.
