@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/capacitybuffer"
 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/provisioning"
+	"sigs.k8s.io/kueue/pkg/controller/concurrentadmission"
 	"sigs.k8s.io/kueue/pkg/controller/core"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -154,6 +155,11 @@ func managerSetupWithClientTransform(
 			},
 		)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred(), "Core controller", failedCtrl)
+
+		if features.Enabled(features.ConcurrentAdmission) {
+			failedCtrl, err = concurrentadmission.SetupControllers(mgr, queues, controllersCfg, nil)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred(), "ConcurrentAdmission controller", failedCtrl)
+		}
 
 		failedCtrl, err = tas.SetupControllers(mgr, queues, cCache, controllersCfg, nil,
 			tas.WithRequeueBatchInterval(time.Second),

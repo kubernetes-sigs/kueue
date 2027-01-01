@@ -740,6 +740,25 @@ func (r *variantReconciler) syncPodsReadyCond(parent, variant *kueue.Workload) b
 	return apimeta.SetStatusCondition(&variant.Status.Conditions, *parentCond)
 }
 
+// syncTopologyAssignments copies the topology assignments of variant to the
+// PodSets of parent that are assigned the same flavors.
+func syncTopologyAssignments(parent, variant *kueue.Workload) bool {
+	if parent.Status.Admission == nil {
+		return false
+	}
+	updated := false
+	for i := range parent.Status.Admission.PodSetAssignments {
+		p := &parent.Status.Admission.PodSetAssignments[i]
+		v := concurrentadmission.FindSameFlavorsAssignment(variant.Status.Admission, p)
+		if v == nil || equality.Semantic.DeepEqual(p.TopologyAssignment, v.TopologyAssignment) {
+			continue
+		}
+		p.TopologyAssignment = v.TopologyAssignment.DeepCopy()
+		updated = true
+	}
+	return updated
+}
+
 // hasRemovedAdmissionFlavor reports whether an assigned flavor is no longer
 // available for concurrent admission in the ClusterQueue.
 func hasRemovedAdmissionFlavor(wl *kueue.Workload, flavorOrder map[kueue.ResourceFlavorReference]int) bool {
@@ -842,6 +861,22 @@ func (r *variantReconciler) syncAdmissionStatus(
 			return r.syncPodsReadyCond(parent, wl), nil
 		}); err != nil {
 			return client.IgnoreNotFound(err)
+		}
+		// During a migration admittedVariant can be the Variant the Job moves to, while the
+		// Parent still has the admission of the Variant it moves from.
+		parentVariant := concurrentadmission.AdmittedVariantForParent(parent, variants)
+		if parentVariant == nil {
+			return nil
+		}
+		var updated bool
+		if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(wl *kueue.Workload) (bool, error) {
+			updated = syncTopologyAssignments(wl, parentVariant)
+			return updated, nil
+		}); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if updated {
+			log.V(3).Info("Synced topology assignments to the parent", "variant", klog.KObj(parentVariant))
 		}
 
 	case admittedVariant == nil && !workload.IsAdmitted(parent):

@@ -56,6 +56,7 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
+	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -105,6 +106,13 @@ func TestNodeFailureReconciler(t *testing.T) {
 
 	workloadWithUnhealthyNode := baseWorkload.DeepCopy()
 	workloadWithUnhealthyNode.Status.UnhealthyNodes = []kueue.UnhealthyNode{{Name: nodeName}}
+	concurrentAdmissionParent := baseWorkload.DeepCopy()
+	concurrentadmission.SetParentVariantLabel(concurrentAdmissionParent)
+	concurrentAdmissionVariant := baseWorkload.DeepCopy()
+	concurrentAdmissionVariant.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: kueue.SchemeGroupVersion.String(), Kind: "Workload", Name: "parent", UID: "parent-uid", Controller: new(true)}}
+	concurrentAdmissionParentWithUnhealthyNode := concurrentAdmissionParent.DeepCopy()
+	concurrentAdmissionParentWithUnhealthyNode.Status.UnhealthyNodes = []kueue.UnhealthyNode{{Name: nodeName2}}
 	workloadWithTwoNodes := utiltestingapi.MakeWorkload(wlName, nsName).
 		Finalizers(kueue.ResourceInUseFinalizerName).
 		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
@@ -124,6 +132,18 @@ func TestNodeFailureReconciler(t *testing.T) {
 		).
 		AdmittedAt(true, testStartTime).
 		Obj()
+
+	// The parent mirrors the assignment of its admitted Variant, and the Pods belong to the parent.
+	concurrentAdmissionParentOfVariant := concurrentAdmissionParent.DeepCopy()
+	concurrentAdmissionParentOfVariant.Name = "parent"
+	concurrentAdmissionParentOfVariant.UID = "parent-uid"
+	concurrentAdmissionParentWithTwoNodes := workloadWithTwoNodes.DeepCopy()
+	concurrentAdmissionParentWithTwoNodes.Name = "parent"
+	concurrentAdmissionParentWithTwoNodes.UID = "parent-uid"
+	concurrentadmission.SetParentVariantLabel(concurrentAdmissionParentWithTwoNodes)
+	concurrentAdmissionVariantWithUnhealthyNode := workloadWithTwoNodes.DeepCopy()
+	concurrentAdmissionVariantWithUnhealthyNode.OwnerReferences = concurrentAdmissionVariant.OwnerReferences
+	concurrentAdmissionVariantWithUnhealthyNode.Status.UnhealthyNodes = []kueue.UnhealthyNode{{Name: nodeName}}
 
 	workloadWithTwoExpectedPods := utiltestingapi.MakeWorkload(wlName, nsName).
 		Finalizers(kueue.ResourceInUseFinalizerName).
@@ -315,6 +335,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 		wantEvictedLQLabels []string
 		wantEventReason     string
 		wantPatchedPods     []string
+		wantPendingPods     []string
 		// wantTASNodeReplacements is a map of (cluster_queue, result) -> expected
 		// counter value for the tas_node_replacements_total metric.
 		wantTASNodeReplacements map[string]map[string]int
@@ -535,6 +556,144 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+		},
+		"Node Deleted, ConcurrentAdmission parent - not marked as unavailable": {
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
+			initObjs: []client.Object{
+				concurrentAdmissionParent.DeepCopy(),
+				basePod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+		},
+		"Node Deleted, ConcurrentAdmission parent with another unhealthy node - not evicted": {
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
+			initObjs: []client.Object{
+				concurrentAdmissionParentWithUnhealthyNode.DeepCopy(),
+				basePod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName2}},
+		},
+		"Node Deleted, ConcurrentAdmission disabled, workload with the parent label - marked as unavailable": {
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: false},
+			initObjs: []client.Object{
+				concurrentAdmissionParent.DeepCopy(),
+				basePod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+		},
+		"Node NotReady, ConcurrentAdmission Variant with a running Pod of its Parent -> waits": {
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true, features.TASReplaceNodeOnPodTermination: true},
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: now}).Obj(),
+				concurrentAdmissionVariant.DeepCopy(),
+				testingpod.MakePod("running-pod", nsName).Annotation(kueue.WorkloadAnnotation, "parent").NodeName(nodeName).StatusPhase(corev1.PodRunning).Obj(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+		},
+		"Node NotReady, ConcurrentAdmission Variant, all Pods of its Parent succeeded -> Healthy": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ConcurrentAdmission:            true,
+				features.TASReplaceNodeOnPodTermination: true,
+				features.TASKeepNodeWithSucceededPods:   true,
+			},
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: now}).Obj(),
+				concurrentAdmissionParentOfVariant.DeepCopy(),
+				concurrentAdmissionVariant.DeepCopy(),
+				testingpod.MakePod("succeeded-pod", nsName).Annotation(kueue.WorkloadAnnotation, "parent").
+					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+					Label(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
+					Annotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
+					NodeSelector(corev1.LabelHostname, nodeName).NodeName(nodeName).StatusPhase(corev1.PodSucceeded).StatusConditions(scheduledInCurrentAdmission).Obj(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+		},
+		"Node Deleted, ConcurrentAdmission Variant, all Pods of its Parent succeeded -> Healthy": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ConcurrentAdmission:            true,
+				features.TASReplaceNodeOnPodTermination: true,
+				features.TASKeepNodeWithSucceededPods:   true,
+			},
+			initObjs: []client.Object{
+				concurrentAdmissionParentOfVariant.DeepCopy(),
+				concurrentAdmissionVariant.DeepCopy(),
+				testingpod.MakePod("succeeded-pod", nsName).Annotation(kueue.WorkloadAnnotation, "parent").
+					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+					Label(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
+					Annotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
+					NodeSelector(corev1.LabelHostname, nodeName).NodeName(nodeName).StatusPhase(corev1.PodSucceeded).StatusConditions(scheduledInCurrentAdmission).Obj(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+		},
+		"Second Node NotReady, ConcurrentAdmission Variant evicted -> pending Pod of its Parent is not failed": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ConcurrentAdmission:            true,
+				features.TASReplaceNodeOnPodTermination: true,
+				features.TASReplaceMultipleFailedNodes:  false,
+			},
+			initObjs: []client.Object{
+				baseNode.Clone().Name(nodeName2).StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: now}).Obj(),
+				concurrentAdmissionParentWithTwoNodes.DeepCopy(),
+				concurrentAdmissionVariantWithUnhealthyNode.DeepCopy(),
+				testingpod.MakePod("pending-pod", nsName).
+					Annotation(kueue.WorkloadAnnotation, "parent").
+					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+					NodeSelector(corev1.LabelHostname, nodeName2).
+					StatusPhase(corev1.PodPending).Obj(),
+			},
+			reconcileRequests: []reconcile.Request{{Name: nodeName2}},
+			wantEvictedCond: &metav1.Condition{
+				Type:    kueue.WorkloadEvicted,
+				Status:  metav1.ConditionTrue,
+				Reason:  kueue.WorkloadEvictedDueToNodeFailures,
+				Message: fmt.Sprintf(nodeMultipleFailuresEvictionMessageFormat, nodeName+", "+nodeName2),
+			},
+			wantPendingPods:      []string{"pending-pod"},
+			ignoreUnhealthyNodes: true,
+		},
+		"Second Node NotReady, ConcurrentAdmission Variant evicted, reconciled again before its Parent is evicted -> pending Pod of its Parent is not failed": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ConcurrentAdmission:            true,
+				features.TASReplaceNodeOnPodTermination: true,
+				features.TASReplaceMultipleFailedNodes:  false,
+			},
+			initObjs: []client.Object{
+				baseNode.Clone().Name(nodeName2).StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: now}).Obj(),
+				concurrentAdmissionParentWithTwoNodes.DeepCopy(),
+				concurrentAdmissionVariantWithUnhealthyNode.DeepCopy(),
+				testingpod.MakePod("pending-pod", nsName).
+					Annotation(kueue.WorkloadAnnotation, "parent").
+					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+					NodeSelector(corev1.LabelHostname, nodeName2).
+					StatusPhase(corev1.PodPending).Obj(),
+			},
+			reconcileRequests: []reconcile.Request{{Name: nodeName2}, {Name: nodeName2}},
+			wantEvictedCond: &metav1.Condition{
+				Type:    kueue.WorkloadEvicted,
+				Status:  metav1.ConditionTrue,
+				Reason:  kueue.WorkloadEvictedDueToNodeFailures,
+				Message: fmt.Sprintf(nodeMultipleFailuresEvictionMessageFormat, nodeName+", "+nodeName2),
+			},
+			wantPendingPods:      []string{"pending-pod"},
+			ignoreUnhealthyNodes: true,
 		},
 		"Node Deleted, late pod exists for reassigned workload -> UnhealthyNodes not polluted": {
 			initObjs: []client.Object{
@@ -1994,6 +2153,17 @@ func TestNodeFailureReconciler(t *testing.T) {
 				}
 			}
 
+			for _, podName := range tc.wantPendingPods {
+				pod := &corev1.Pod{}
+				if err := cl.Get(ctx, types.NamespacedName{Name: podName, Namespace: nsName}, pod); err != nil {
+					t.Errorf("Failed to get pod %s: %v", podName, err)
+					continue
+				}
+				if diff := cmp.Diff(corev1.PodPending, pod.Status.Phase); diff != "" {
+					t.Errorf("Unexpected phase of pod %s (-want/+got):\n%s", podName, diff)
+				}
+			}
+
 			for _, podName := range tc.wantPatchedPods {
 				pod := &corev1.Pod{}
 				if err := cl.Get(ctx, types.NamespacedName{Name: podName, Namespace: nsName}, pod); err != nil {
@@ -2155,7 +2325,7 @@ func TestGetWorkloadStatus(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to list pods: %v", err)
 			}
-			health, err := reconciler.getWorkloadStatus(ctx, tc.nodeName, tc.node, wlKey, wl, pods)
+			health, err := reconciler.getWorkloadStatus(ctx, tc.nodeName, tc.node, wlKey, wl, map[types.NamespacedName][]*corev1.Pod{wlKey: pods})
 			if err != nil {
 				t.Fatalf("Unexpected error: %v", err)
 			}
