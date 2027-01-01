@@ -1119,7 +1119,8 @@ const (
 	// Makes each job controller watch WorkloadPriorityClasses and, when a class is
 	// created, reconcile the objects whose kueue.x-k8s.io/priority-class label
 	// names it. Disable this gate to leave such objects to the reconcile retry,
-	// which can take up to about 17 minutes.
+	// which can take up to about 17 minutes. An object whose Workload holds quota
+	// is not retried and picks up the class on its next event.
 	JobsWatchWorkloadPriorityClasses featuregate.Feature = "JobsWatchWorkloadPriorityClasses"
 
 	// owner: @nataliekung

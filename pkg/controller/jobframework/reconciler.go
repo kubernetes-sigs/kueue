@@ -1050,7 +1050,19 @@ func (r *JobReconciler) updateWorkloadPriorityAndQueueName(ctx context.Context, 
 			wl.Spec.QueueName = QueueName(job)
 		}
 	}
-	return updateWorkloadPriority(ctx, r.client, r.record, job.Object(), getCustomPriorityClassFuncFromJob(job), prepareQueueNameChange, wls...)
+	err := updateWorkloadPriority(ctx, r.client, r.record, job.Object(), getCustomPriorityClassFuncFromJob(job), prepareQueueNameChange, wls...)
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+	for _, wl := range wls {
+		// A missing class must not block the finish or eviction of a job that holds
+		// quota. The WorkloadPriorityClass watch reconciles the job once the class
+		// is created.
+		if wl != nil && workload.HasQuotaReservation(wl) {
+			return nil
+		}
+	}
+	return err
 }
 
 func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob GenericJob, ancestorJob client.Object) (bool, error) {
@@ -1882,7 +1894,9 @@ func updateWorkloadPriority(
 // reserved quota without a priorityClassRef can no longer be given one.
 func classifyWorkloadsForPriorityUpdate(log logr.Logger, jobPriorityClassName string, wls []*kueue.Workload) (sameClassName, needsClassChange []*kueue.Workload) {
 	for _, wl := range wls {
-		if wl == nil {
+		// A finished workload is no longer scheduled, so its priority does not
+		// matter, and a missing class must not keep a completed job retrying.
+		if wl == nil || workload.IsFinished(wl) {
 			continue
 		}
 		// The API server refuses to add a priorityClassRef once quota is reserved
@@ -2533,8 +2547,10 @@ func (r *JobReconciler) prepareWorkload(ctx context.Context, job GenericJob, wl 
 // class, and a NotFound raised anywhere else keeps its existing handling.
 //
 // The event does not stand in for the error, which is returned unchanged, so
-// the reconcile still fails and no Workload is created or updated. A later
-// reconciliation succeeds once the class exists.
+// no Workload is created or updated. The reconcile fails too, unless the
+// Workload holds quota: updateWorkloadPriorityAndQueueName ignores the error
+// then, so that the job can still finish or be evicted. A later reconciliation
+// succeeds once the class exists.
 func ExtractPriority(
 	ctx context.Context,
 	c client.Client,
