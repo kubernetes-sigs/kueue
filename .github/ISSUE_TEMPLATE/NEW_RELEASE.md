@@ -12,6 +12,9 @@ labels: area/release
 Please do not remove items from the checklist
 -->
 > **Note:** To retry a command, post it again as a new comment (`Re-run all jobs` skips already-processed comments; `Re-run failed jobs` still works for failed downstream jobs).
+- [ ] Check that every pull request that removed or changed a feature gate has a release note. Run `git fetch upstream --tags --force` and `pip install -r hack/releasing/requirements.txt`, then run the script below, and run `/set-release-note` on each pull request it marks with `release-note-none`.
+  - For a major or minor release, start from the `.0` tag of the previous minor release: `./hack/releasing/check_feature_gate_notes.py --start v0.x.0 --end upstream/main`.
+  - For a patch release, start from the previous patch tag: `./hack/releasing/check_feature_gate_notes.py --start v0.x.y --end upstream/release-0.x`.
 - [ ] Verify that the changelog in this issue is up-to-date by running `/sync-release-notes` (or locally `GITHUB_USER=<your-user> ./hack/releasing/sync-notes.sh $VERSION`). <!-- step:sync-release-notes -->
 - [ ] (Optional) For major and minor releases, run ChatOps command `/create-release-candidate` on this issue to publish a pre-release build for community testing. <!-- step:create-release-candidate -->
 - [ ] [OWNERS](https://github.com/kubernetes-sigs/kueue/blob/main/OWNERS) must LGTM the release proposal.
