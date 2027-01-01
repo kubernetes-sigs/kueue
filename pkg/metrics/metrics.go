@@ -114,6 +114,15 @@ const (
 	CQStatusActive ClusterQueueStatus = "active"
 	// CQStatusTerminating means the clusterQueue is in pending deletion.
 	CQStatusTerminating ClusterQueueStatus = "terminating"
+
+	// PreemptionSkipReasonOverlappingTargets is the 'reason' label value of
+	// AdmissionCyclePreemptionSkipsTotal when a workload's preemption targets
+	// overlapped with another workload already processed in the same scheduling cycle.
+	PreemptionSkipReasonOverlappingTargets = "OverlappingPreemptionTargets"
+	// PreemptionSkipReasonNoLongerFits is the 'reason' label value of
+	// AdmissionCyclePreemptionSkipsTotal when a workload no longer fit after another
+	// workload consumed capacity in the same scheduling cycle.
+	PreemptionSkipReasonNoLongerFits = "NoLongerFits"
 )
 
 var (
@@ -170,6 +179,10 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",replica_role="one of `leader`, `follower`, or `standalone`"
 	AdmissionCyclePreemptionSkips *prometheus.GaugeVec
+
+	// +metricsdoc:group=clusterqueue
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",reason="why the preemption was skipped, one of `OverlappingPreemptionTargets` or `NoLongerFits`",replica_role="one of `leader`, `follower`, or `standalone`"
+	AdmissionCyclePreemptionSkipsTotal *prometheus.CounterVec
 
 	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",result="one of `new_targets`, `deferred_fit`, or `skipped`",replica_role="one of `leader`, `follower`, or `standalone`"
@@ -549,6 +562,17 @@ A workload is observed once per admission, so it is observed again if it is evic
 		}, append([]string{"cluster_queue", "replica_role"}, clusterQueueMetricsLabels...),
 	)
 	trackGaugeVec(AdmissionCyclePreemptionSkips, gaugeCleanupScopeClusterQueue)
+
+	AdmissionCyclePreemptionSkipsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: constants.KueueName,
+			Name:      "admission_cycle_preemption_skips_total",
+			Help: `The total number of times Workloads in the ClusterQueue got preemption candidates but had to be skipped because other ClusterQueues needed the same resources in the same cycle.
+The label 'reason' can have the following values:
+- "OverlappingPreemptionTargets" means the Workload's preemption targets overlapped with another Workload already processed in the same scheduling cycle.
+- "NoLongerFits" means the Workload no longer fit after another Workload consumed capacity in the same scheduling cycle.`,
+		}, append([]string{"cluster_queue", "reason", "replica_role"}, clusterQueueMetricsLabels...),
+	)
 
 	PreemptionTargetRecomputationsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -1551,6 +1575,7 @@ func ClearClusterQueueMetrics(cq kueue.ClusterQueueReference) {
 	EvictedWorkloadsOnceTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	PreemptedWorkloadsTotal.DeletePartialMatch(prometheus.Labels{"preempting_cluster_queue": cqName})
 	PartiallyPreemptedWorkloadsTotal.DeletePartialMatch(prometheus.Labels{"preempting_cluster_queue": cqName})
+	AdmissionCyclePreemptionSkipsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	PreemptionTargetRecomputationsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	RefillStopsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	TASNodeReplacementsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
@@ -1870,6 +1895,11 @@ func ReportAdmissionCyclePreemptionSkips(cqName kueue.ClusterQueueReference, cou
 	AdmissionCyclePreemptionSkips.WithLabelValues(labels...).Set(float64(count))
 }
 
+func ReportAdmissionCyclePreemptionSkipTotal(cqName kueue.ClusterQueueReference, reason string, customLabelValues []string, tracker *roletracker.RoleTracker) {
+	labels := append([]string{string(cqName), reason, roletracker.GetRole(tracker)}, customLabelValues...)
+	AdmissionCyclePreemptionSkipsTotal.WithLabelValues(labels...).Inc()
+}
+
 // ReportPreemptionTargetRecomputation increments the counter for a preemption
 // target recomputation result. The result must be one of
 // PreemptionTargetRecomputationResultNewTargets, PreemptionTargetRecomputationResultDeferredFit,
@@ -1970,6 +2000,7 @@ func Register() {
 		MultiKueueWorkloadsEvictedTotal,
 		MultiKueueWorkloadNominationRounds,
 		AdmissionCyclePreemptionSkips,
+		AdmissionCyclePreemptionSkipsTotal,
 		PreemptionTargetRecomputationsTotal,
 		RefillStopsTotal,
 		TASNodeReplacementsTotal,
