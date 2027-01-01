@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
+	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	slicesutil "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
@@ -320,10 +321,25 @@ func FinishReplacedWorkloadSlices(ctx context.Context, clnt client.Client, clk c
 	}
 	log := ctrl.LoggerFrom(ctx)
 	replaced := sets.New[workload.Reference]()
+	// A slice finished below passes its deactivation to every slice that replaces it, not only to those holding quota.
+	// The scheduler can still admit a pending or evicted one, and the Job would then run on it.
+	replacements := make(map[workload.Reference][]*kueue.Workload)
 	for i := range wls {
 		if key := replacementTarget(&wls[i]); key != nil {
 			replaced.Insert(*key)
 		}
+		if key := ReplacementForKey(&wls[i]); key != nil {
+			replacements[*key] = append(replacements[*key], &wls[i])
+		}
+	}
+	err = copyDeactivationDownChains(ctx, clnt, wls, func(wl *kueue.Workload) []*kueue.Workload {
+		if !replaced.Has(workload.Key(wl)) {
+			return nil
+		}
+		return replacements[workload.Key(wl)]
+	})
+	if err != nil {
+		return err
 	}
 	for i := range wls {
 		predecessor := &wls[i]
@@ -334,6 +350,48 @@ func FinishReplacedWorkloadSlices(ctx context.Context, clnt client.Client, clk c
 			return err
 		}
 		log.V(3).Info("Finished workload slice that was not finished by the scheduler", "workload", klog.KObj(predecessor))
+	}
+	// The caller goes on with its own copy of wl, so it must see a deactivation copied to wl above.
+	if i := slices.IndexFunc(wls, func(listed kueue.Workload) bool { return workload.Key(&listed) == workload.Key(wl) }); i >= 0 && !workload.IsActive(&wls[i]) {
+		wl.Spec.Active = new(false)
+	}
+	return nil
+}
+
+// copyDeactivationDownChains calls copyDeactivation for each of workloads, before the caller finishes any of them.
+// The workloads are not in chain order, so a single pass could finish a slice before the deactivation of the slice it replaces reaches it.
+// A chain is no longer than the list, so as many passes carry a deactivation to the end of the chain.
+func copyDeactivationDownChains(ctx context.Context, clnt client.Client, workloads []kueue.Workload, replacementsOf func(*kueue.Workload) []*kueue.Workload) error {
+	for range workloads {
+		for i := range workloads {
+			if err := copyDeactivation(ctx, clnt, &workloads[i], replacementsOf(&workloads[i])...); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// copyDeactivation deactivates replacements if predecessor is deactivated, before the caller finishes predecessor.
+// A replacement can reserve quota after predecessor was deactivated, and the finish makes it the Job's Workload.
+// Without the copy, the Job would run on the replacement against the deactivation.
+// The finish sends the resourceVersion of predecessor, so it fails if predecessor changed after it was read.
+func copyDeactivation(ctx context.Context, clnt client.Client, predecessor *kueue.Workload, replacements ...*kueue.Workload) error {
+	if workload.IsActive(predecessor) {
+		return nil
+	}
+	for _, replacement := range replacements {
+		if !workload.IsActive(replacement) {
+			continue
+		}
+		if err := clientutil.Patch(ctx, clnt, replacement, func() (bool, error) {
+			replacement.Spec.Active = new(false)
+			return true, nil
+		}); err != nil {
+			return fmt.Errorf("failed to deactivate the replacement of a deactivated workload slice: %w", err)
+		}
+		ctrl.LoggerFrom(ctx).V(3).Info("Deactivated the replacement of a deactivated workload slice",
+			"workload", klog.KObj(replacement), "replacementFor", klog.KObj(predecessor))
 	}
 	return nil
 }
@@ -367,8 +425,14 @@ func normalizeActiveSlices(
 	// Index replacements by the workload they replace. On duplicate claims
 	// (race-created forks), prefer the admitted one.
 	replacements := make(map[workload.Reference]*kueue.Workload)
+	// A slice finished below passes its deactivation to every slice that replaces it, evicted ones included.
+	// The fork kept below need not be the one indexed in replacements, and an evicted fork is requeued while active if its finish fails.
+	forks := make(map[workload.Reference][]*kueue.Workload)
 	for i := range workloads {
 		wl := &workloads[i]
+		if replKey := ReplacementForKey(wl); replKey != nil {
+			forks[*replKey] = append(forks[*replKey], wl)
+		}
 		if replKey := ReplacementForKey(wl); replKey != nil && !workload.IsEvicted(wl) {
 			if existing, ok := replacements[*replKey]; !ok || (!workload.HasQuotaReservation(existing) && workload.HasQuotaReservation(wl)) {
 				replacements[*replKey] = wl
@@ -434,6 +498,16 @@ func normalizeActiveSlices(
 		selectedWorkload = latestNonEvicted
 	}
 
+	// Only the slices finished below pass their deactivation on.
+	err := copyDeactivationDownChains(ctx, clnt, workloads, func(wl *kueue.Workload) []*kueue.Workload {
+		if wl == selectedWorkload || wl == latestWithQuotaReservation || (cancelPendingReplacement && wl == pendingReplacement) {
+			return nil
+		}
+		return forks[workload.Key(wl)]
+	})
+	if err != nil {
+		return nil, err
+	}
 	for i := range workloads {
 		wl := &workloads[i]
 		if wl == selectedWorkload || wl == latestWithQuotaReservation {
