@@ -123,7 +123,13 @@ func TestWlReconcile(t *testing.T) {
 		// worker1NotInClustersReconciler keeps the MultiKueueCluster of worker1 but not its
 		// client in the clusters reconciler, as after a restart before the cluster is reconciled.
 		worker1NotInClustersReconciler bool
-		dispatcherName                 *string
+		// worker1MultiKueueClusterDeleted removes the MultiKueueCluster of worker1,
+		// while worker1 stays listed in the MultiKueueConfig.
+		worker1MultiKueueClusterDeleted bool
+		// worker1MultiKueueClusterDeleting keeps the MultiKueueCluster of worker1 with a deletion
+		// timestamp, held by a finalizer of another controller.
+		worker1MultiKueueClusterDeleting bool
+		dispatcherName                   *string
 
 		// second worker
 		useSecondWorker          bool
@@ -3577,6 +3583,139 @@ func TestWlReconcile(t *testing.T) {
 					Obj(),
 			},
 		},
+		"the local workload is retried immediately when its admitting cluster in the config has no MultiKueueCluster": {
+			featureGates:                    map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
+			reconcileFor:                    "wl1",
+			worker1MultiKueueClusterDeleted: true,
+			worker1NotInClustersReconciler:  true,
+			useSecondWorker:                 true,
+			managersJobs:                    []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateReady,
+						Message: `The workload was admitted on "worker1"`,
+					}).
+					ClusterName("worker1").
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateRetry,
+						Message: `Admitting remote no longer exists, Previously: "Ready"`,
+					}).
+					ClusterName("worker1").
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					Obj(),
+			},
+		},
+		"the local workload is retried immediately when its admitting cluster in the config has a MultiKueueCluster being deleted": {
+			featureGates:                     map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
+			reconcileFor:                     "wl1",
+			worker1MultiKueueClusterDeleting: true,
+			worker1NotInClustersReconciler:   true,
+			useSecondWorker:                  true,
+			managersJobs:                     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateReady,
+						Message: `The workload was admitted on "worker1"`,
+					}).
+					ClusterName("worker1").
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateRetry,
+						Message: `Admitting remote no longer exists, Previously: "Ready"`,
+					}).
+					ClusterName("worker1").
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					Obj(),
+			},
+		},
+		"the local workload is retried immediately when its admitting cluster in the config loses its MultiKueueCluster while its client is still reconnecting": {
+			featureGates:                    map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
+			reconcileFor:                    "wl1",
+			worker1MultiKueueClusterDeleted: true,
+			worker1Reconnecting:             true,
+			worker1DisconnectedSince:        new(now),
+			useSecondWorker:                 true,
+			managersJobs:                    []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateReady,
+						Message: `The workload was admitted on "worker1"`,
+					}).
+					ClusterName("worker1").
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateRetry,
+						Message: `Admitting remote no longer exists, Previously: "Ready"`,
+					}).
+					ClusterName("worker1").
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					Obj(),
+			},
+		},
+		"the local workload admission check stays Ready when its admitting cluster in the config is not yet in the clusters reconciler": {
+			featureGates:                   map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
+			reconcileFor:                   "wl1",
+			worker1NotInClustersReconciler: true,
+			useSecondWorker:                true,
+			managersJobs:                   []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateReady,
+						Message: `The workload was admitted on "worker1"`,
+					}).
+					ClusterName("worker1").
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateReady,
+						Message: `The workload was admitted on "worker1"`,
+					}).
+					ClusterName("worker1").
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					Obj(),
+			},
+			wantResult: &reconcile.Result{RequeueAfter: defaultWorkerLostTimeout},
+		},
 		"the local workload is retried when the admission check is Ready but no admitting cluster is recorded": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
 			reconcileFor: "wl1",
@@ -4427,8 +4566,16 @@ func TestWlReconcile(t *testing.T) {
 					utiltestingapi.MakeAdmissionCheck("ac1").ControllerName(kueue.MultiKueueControllerName).
 						Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config1").
 						Obj(),
-					utiltestingapi.MakeMultiKueueCluster("worker1").Obj(),
 				)
+				switch {
+				case tc.worker1MultiKueueClusterDeleting:
+					managerBuilder = managerBuilder.WithObjects(utiltestingapi.MakeMultiKueueCluster("worker1").
+						Finalizers("example.com/finalizer").
+						DeletionTimestamp(now).
+						Obj())
+				case !tc.worker1MultiKueueClusterDeleted:
+					managerBuilder = managerBuilder.WithObjects(utiltestingapi.MakeMultiKueueCluster("worker1").Obj())
+				}
 				if tc.useSecondWorker {
 					managerBuilder = managerBuilder.WithObjects(utiltestingapi.MakeMultiKueueCluster("worker2").Obj())
 				}
@@ -4625,6 +4772,8 @@ func TestOrphanedRemoteWorkloadCleanedAfterReconnect(t *testing.T) {
 		WithStatusSubresource(&managerWl).
 		WithObjects(
 			utiltestingapi.MakeMultiKueueConfig("config1").Clusters("worker1", "worker2").Obj(),
+			utiltestingapi.MakeMultiKueueCluster("worker1").Obj(),
+			utiltestingapi.MakeMultiKueueCluster("worker2").Obj(),
 			utiltestingapi.MakeAdmissionCheck("ac1").ControllerName(kueue.MultiKueueControllerName).
 				Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config1").
 				Obj(),
@@ -4762,8 +4911,10 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 		worker1Workloads []kueue.Workload
 		resetErr         error
 		// worker1OnStatusUpdateError fails the status updates on worker1.
-		worker1OnStatusUpdateError error
-		worker1Disconnected        bool
+		worker1OnStatusUpdateError       error
+		worker1Disconnected              bool
+		worker1MultiKueueClusterDeleted  bool
+		worker1MultiKueueClusterDeleting bool
 
 		wantResetKeys    []types.NamespacedName
 		wantRequeueAfter time.Duration
@@ -4827,6 +4978,22 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				Obj(),
 			worker1Disconnected: true,
 			wantRequeueAfter:    defaultWorkerLostTimeout,
+		},
+		"evicted wl with reservation resets the local status when a disconnected worker has no MultiKueueCluster": {
+			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).
+				Obj(),
+			worker1Disconnected:             true,
+			worker1MultiKueueClusterDeleted: true,
+			wantResetKeys:                   []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+		},
+		"evicted wl with reservation resets the local status when a disconnected worker has a MultiKueueCluster being deleted": {
+			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).
+				Obj(),
+			worker1Disconnected:              true,
+			worker1MultiKueueClusterDeleting: true,
+			wantResetKeys:                    []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
 		},
 		"wl with reservation that is not evicted yet does not reset the local status while a worker is unavailable": {
 			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).ClusterName("worker1").Obj(),
@@ -4900,18 +5067,28 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 
+			managerObjects := []client.Object{
+				utiltestingapi.MakeMultiKueueConfig("config1").Clusters("worker1").Obj(),
+				utiltestingapi.MakeAdmissionCheck("ac1").ControllerName(kueue.MultiKueueControllerName).
+					Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config1").
+					Obj(),
+			}
+			switch {
+			case tc.worker1MultiKueueClusterDeleting:
+				managerObjects = append(managerObjects, utiltestingapi.MakeMultiKueueCluster("worker1").
+					Finalizers("example.com/test-finalizer").
+					DeletionTimestamp(now).
+					Obj())
+			case !tc.worker1MultiKueueClusterDeleted:
+				managerObjects = append(managerObjects, utiltestingapi.MakeMultiKueueCluster("worker1").Obj())
+			}
 			managerClient := getClientBuilder(ctx).
 				WithInterceptorFuncs(interceptor.Funcs{
 					SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
 				}).
 				WithLists(&kueue.WorkloadList{Items: []kueue.Workload{tc.managersWorkload}}, &batchv1.JobList{Items: []batchv1.Job{*baseJob.DeepCopy()}}).
 				WithStatusSubresource(&tc.managersWorkload).
-				WithObjects(
-					utiltestingapi.MakeMultiKueueConfig("config1").Clusters("worker1").Obj(),
-					utiltestingapi.MakeAdmissionCheck("ac1").ControllerName(kueue.MultiKueueControllerName).
-						Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config1").
-						Obj(),
-				).
+				WithObjects(managerObjects...).
 				Build()
 
 			jobAdapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
@@ -5127,6 +5304,8 @@ func TestRemoveObjectsOnPreviousClusters(t *testing.T) {
 			managerObjects := []client.Object{
 				testingjob.MakeJob("job1", TestNamespace).ManagedBy(kueue.MultiKueueControllerName).Obj(),
 				utiltestingapi.MakeMultiKueueConfig("config1").Clusters(tc.configClusters...).Obj(),
+				utiltestingapi.MakeMultiKueueCluster("worker1").Obj(),
+				utiltestingapi.MakeMultiKueueCluster("worker2").Obj(),
 				utiltestingapi.MakeAdmissionCheck("ac1").ControllerName(kueue.MultiKueueControllerName).
 					Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config1").
 					Obj(),

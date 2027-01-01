@@ -584,6 +584,9 @@ func (w *wlReconciler) admittingWorkerLostSince(clusterName string) time.Time {
 // plus the cluster that admitted the workload if it was removed from the config since.
 // Removing a cluster from the config only stops new dispatches to it, so the workload keeps
 // running there instead of being dispatched again while its remote objects are left behind.
+// A disconnected cluster whose MultiKueueCluster is missing or being deleted is omitted from
+// unavailableClusters, because nothing can reconnect it and keeping it unavailable would block
+// both eviction retry and resetting the local job status.
 func (w *wlReconciler) remoteClientsForWorkload(
 	ctx context.Context,
 	acName kueue.AdmissionCheckReference,
@@ -595,23 +598,24 @@ func (w *wlReconciler) remoteClientsForWorkload(
 	}
 	clusterNames := cfg.Spec.Clusters
 	if admitting := workload.ClusterName(local); admitting != "" && !slices.Contains(clusterNames, admitting) {
-		// Without a MultiKueueCluster the admitting cluster cannot be reached,
-		// so leave it out and let the workload be retried right away.
-		// Check the object rather than w.clusters: after a restart, the clusters reconciler
-		// may not have added the cluster yet, while the cached Get waits for the informer to sync.
-		err := w.client.Get(ctx, types.NamespacedName{Name: admitting}, &kueue.MultiKueueCluster{})
-		if client.IgnoreNotFound(err) != nil {
-			return nil, nil, err
-		}
-		if err == nil {
-			clusterNames = append(clusterNames, admitting)
-		}
+		clusterNames = append(slices.Clone(clusterNames), admitting)
 	}
 	availableClients = make(map[string]*remoteClient, len(clusterNames))
 	for _, clusterName := range clusterNames {
-		if client, found := w.clusters.controllerFor(clusterName); found && client.connState.isConnected() {
-			availableClients[clusterName] = client
-		} else {
+		if rc, found := w.clusters.controllerFor(clusterName); found && rc.connState.isConnected() {
+			availableClients[clusterName] = rc
+			continue
+		}
+		// Check the MultiKueueCluster object rather than w.clusters: after a restart, the
+		// clusters reconciler may not have added the cluster yet, while the cached Get waits
+		// for the informer to sync. If the object is missing or being deleted, its client has
+		// been (or will be) dropped, so leave it out of unavailableClusters.
+		cluster := &kueue.MultiKueueCluster{}
+		err := w.client.Get(ctx, types.NamespacedName{Name: clusterName}, cluster)
+		if client.IgnoreNotFound(err) != nil {
+			return nil, nil, err
+		}
+		if err == nil && cluster.DeletionTimestamp.IsZero() {
 			unavailableClusters = append(unavailableClusters, clusterName)
 		}
 	}
@@ -976,7 +980,8 @@ func (w *wlReconciler) reconcileRemoteEviction(
 //     observed.
 //   - An empty ClusterName: this cannot arise from normal admission, so surface it and retry.
 //   - Otherwise (reachable with no admitted remote, e.g. reconcileGroup deleted its remote
-//     as out of sync): the admitted remote is gone, so retry immediately.
+//     as out of sync, or its MultiKueueCluster is missing or being deleted): the admitted
+//     remote is gone, so retry on this reconcile.
 func (w *wlReconciler) reconcileAdmittingRemoteLost(ctx context.Context, log klog.Logger, group *wlGroup, acs *kueue.AdmissionCheckState) (reconcile.Result, error) {
 	admitting := ptr.Deref(group.local.Status.ClusterName, "")
 	if admitting != "" && slices.Contains(group.unavailableClusters, admitting) {
