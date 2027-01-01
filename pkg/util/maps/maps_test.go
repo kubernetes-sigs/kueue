@@ -276,6 +276,21 @@ func TestToRefMap(t *testing.T) {
 	}
 }
 
+func TestHaveConflict(t *testing.T) {
+	a := map[string]string{"a": "same", "b": "1", "c": "1", "d": "1", "only-a": "1"}
+	b := map[string]string{"a": "same", "b": "2", "c": "2", "d": "2", "only-b": "1"}
+	want := "conflict for key=b, value1=1, value2=2"
+	// Map iteration order is random, so one call could pass by luck.
+	for range 100 {
+		if err := HaveConflict(a, b); err == nil || err.Error() != want {
+			t.Fatalf("HaveConflict() = %v, want %q", err, want)
+		}
+	}
+	if err := HaveConflict(a, map[string]string{"a": "same", "only-b": "1"}); err != nil {
+		t.Errorf("HaveConflict() = %v, want nil", err)
+	}
+}
+
 func TestContains(t *testing.T) {
 	cases := map[string]struct {
 		a          map[string]int

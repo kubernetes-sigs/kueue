@@ -33,6 +33,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -4676,5 +4677,47 @@ func TestReconcileScaleDown(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUnadmittedConditionRetriesRuntimeClassChangedMidValidation(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.UnadmittedWorkloadsObservability, true)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+	rc := utiltesting.MakeRuntimeClass("rc", "handler").Scheduling(map[string]string{"pool": "cpu"}).Obj()
+	changed := utiltesting.MakeRuntimeClass("rc", "handler").Scheduling(map[string]string{"pool": "gpu"}).Obj()
+	wl := utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).RuntimeClass(rc.Name).Obj()).
+		Obj()
+
+	// The class changes after the Info is built and before it is validated.
+	gets := 0
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(utiltesting.MakeNamespace(metav1.NamespaceDefault), rc).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if out, ok := obj.(*nodev1.RuntimeClass); ok {
+					if gets++; gets > 1 {
+						changed.DeepCopyInto(out)
+						return nil
+					}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	cqCache := schdcache.New(cl)
+	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Adding ClusterQueue: %v", err)
+	}
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+	r := NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})
+
+	reason, msg, err := r.resolveGranularUnadmittedQuotaReservedCondition(ctx, wl, true, true, cq)
+	if !errors.Is(err, workload.ErrOutdatedEffectivePodSpecs) {
+		t.Errorf("error = %v, want %v so the reconcile retries", err, workload.ErrOutdatedEffectivePodSpecs)
+	}
+	if reason != "" {
+		t.Errorf("reason = %q (%s), want none", reason, msg)
 	}
 }

@@ -17,6 +17,7 @@ limitations under the License.
 package maps
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -39,14 +40,20 @@ func Copy[K comparable, V any, S ~map[K]V](dst *S, src S) {
 	maps.Copy(*dst, src)
 }
 
-// HaveConflict checks if a and b have the same key, but different value
-func HaveConflict[K comparable, V comparable, S ~map[K]V](a, b S) error {
+// HaveConflict checks if a and b have the same key, but different value.
+// It reports the smallest such key, so the error is the same on every call.
+func HaveConflict[K cmp.Ordered, V comparable, S ~map[K]V](a, b S) error {
+	var conflicts []K
 	for k, av := range a {
 		if bv, found := b[k]; found && av != bv {
-			return fmt.Errorf("conflict for key=%v, value1=%v, value2=%v", k, av, bv)
+			conflicts = append(conflicts, k)
 		}
 	}
-	return nil
+	if len(conflicts) == 0 {
+		return nil
+	}
+	k := slices.Min(conflicts)
+	return fmt.Errorf("conflict for key=%v, value1=%v, value2=%v", k, a[k], b[k])
 }
 
 // MergeKeepExisting copies src into *dst, keeping the existing values on conflict.
