@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/sparkapplication"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -31,6 +32,7 @@ import (
 	testingspark "sigs.k8s.io/kueue/pkg/util/testingjobs/sparkapplication"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("SparkApplication Webhook", func() {
@@ -103,6 +105,54 @@ var _ = ginkgo.Describe("SparkApplication Webhook", func() {
 				err := k8sClient.Create(ctx, app)
 				gomega.Expect(err).Should(gomega.HaveOccurred())
 				gomega.Expect(err).Should(utiltesting.BeForbiddenError())
+			})
+
+			ginkgo.When("ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp is enabled", func() {
+				ginkgo.BeforeEach(func() {
+					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, true)
+				})
+
+				ginkgo.It("should reject a negative partial scale-up min start count on the executors on create", func() {
+					app := testingspark.MakeSparkApplication("sparkapp", ns.Name).
+						Queue("queue-name").
+						Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+						DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MaxExecutors: new(int32(4))}).
+						ExecutorAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+						Obj()
+					gomega.Expect(k8sClient.Create(ctx, app)).Should(integration.BeForbiddenErrorWithMessage(
+						"spec.executor.annotations[" + kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation + `]: Invalid value: "-1": must be a non-negative integer`))
+				})
+
+				ginkgo.It("should reject a negative partial scale-up min start count set on the executors on update", func() {
+					app := testingspark.MakeSparkApplication("sparkapp", ns.Name).
+						Queue("queue-name").
+						Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+						DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MaxExecutors: new(int32(4))}).
+						ExecutorAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+						Obj()
+					behavioral.MustCreate(ctx, k8sClient, app)
+
+					createdApp := &sparkappv1beta2.SparkApplication{}
+					gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: app.Name, Namespace: app.Namespace}, createdApp)).Should(gomega.Succeed())
+					createdApp.Spec.Executor.Annotations[kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation] = "-1"
+					gomega.Expect(k8sClient.Update(ctx, createdApp)).Should(integration.BeForbiddenErrorWithMessage(
+						"spec.executor.annotations[" + kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation + `]: Invalid value: "-1": must be a non-negative integer`))
+				})
+
+				ginkgo.It("should allow changing the partial scale-up min start count of the executors", func() {
+					app := testingspark.MakeSparkApplication("sparkapp", ns.Name).
+						Queue("queue-name").
+						Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+						DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MaxExecutors: new(int32(4))}).
+						ExecutorAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+						Obj()
+					behavioral.MustCreate(ctx, k8sClient, app)
+
+					createdApp := &sparkappv1beta2.SparkApplication{}
+					gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: app.Name, Namespace: app.Namespace}, createdApp)).Should(gomega.Succeed())
+					createdApp.Spec.Executor.Annotations[kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation] = "2"
+					gomega.Expect(k8sClient.Update(ctx, createdApp)).Should(gomega.Succeed())
+				})
 			})
 		})
 	})

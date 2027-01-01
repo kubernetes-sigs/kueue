@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
@@ -254,11 +255,7 @@ func Merge(log logr.Logger, meta *metav1.ObjectMeta, spec *corev1.PodSpec, info 
 // RestorePodSpec sets replica metadata and spec fields based on PodSetInfo.
 // It returns true if there is any change.
 func RestorePodSpec(meta *metav1.ObjectMeta, spec *corev1.PodSpec, info PodSetInfo) bool {
-	changed := false
-	if !maps.Equal(meta.Annotations, info.Annotations) {
-		meta.Annotations = maps.Clone(info.Annotations)
-		changed = true
-	}
+	changed := RestoreAnnotations(&meta.Annotations, info.Annotations)
 	if !maps.Equal(meta.Labels, info.Labels) {
 		meta.Labels = maps.Clone(info.Labels)
 		changed = true
@@ -277,6 +274,34 @@ func RestorePodSpec(meta *metav1.ObjectMeta, spec *corev1.PodSpec, info PodSetIn
 		changed = true
 	}
 	return changed
+}
+
+// RestoreAnnotations sets *current to a copy of target, except that the
+// kueue.x-k8s.io/partial-scale-up-podset-min-start-count annotation keeps its presence and value
+// in *current.
+// Kueue never sets that annotation, so *current holds the user's latest edit, and restoring the
+// Workload's copy could get Kueue's stop patch rejected.
+// It returns true if there is any change.
+func RestoreAnnotations(current *map[string]string, target map[string]string) bool {
+	key := constants.PodSetPartialScaleUpMinStartCountAnnotation
+	value, found := (*current)[key]
+	if _, targetFound := target[key]; found || targetFound {
+		target = maps.Clone(target)
+		delete(target, key)
+		if found {
+			if target == nil {
+				target = make(map[string]string, 1)
+			}
+			target[key] = value
+		} else if len(target) == 0 {
+			target = nil
+		}
+	}
+	if maps.Equal(*current, target) {
+		return false
+	}
+	*current = maps.Clone(target)
+	return true
 }
 
 func BadPodSetsInfoLenError(want, got int) error {
