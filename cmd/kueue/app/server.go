@@ -286,6 +286,12 @@ func runWithOptions(ctx context.Context, args []string, out io.Writer, metricsCe
 		}
 		cacheOptions = append(cacheOptions, schdcache.WithDeviceTaintRules(served))
 	}
+	serverVersionFetcher, err := setupServerVersionFetcher(mgr, kubeConfig)
+	if err != nil {
+		return fmt.Errorf("unable to setup server version fetcher: %w", err)
+	}
+	cacheOptions = append(cacheOptions, schdcache.WithServerVersionFetcher(serverVersionFetcher))
+	queueOptions = append(queueOptions, qcache.WithServerVersionFetcher(serverVersionFetcher))
 	cCache := schdcache.New(mgr.GetClient(), cacheOptions...)
 
 	// setup inadmissible workload requeuer
@@ -312,11 +318,6 @@ func runWithOptions(ctx context.Context, args []string, out io.Writer, metricsCe
 		return fmt.Errorf("unable to setup indexes: %w", err)
 	}
 	debugger.NewDumper(cCache, queues).ListenForSignal(ctx)
-
-	serverVersionFetcher, err := setupServerVersionFetcher(mgr, kubeConfig)
-	if err != nil {
-		return fmt.Errorf("unable to setup server version fetcher: %w", err)
-	}
 
 	if metricsCertWatcher != nil {
 		if err := mgr.Add(metricsCertWatcher); err != nil {
@@ -346,6 +347,7 @@ func runWithOptions(ctx context.Context, args []string, out io.Writer, metricsCe
 		ResourceFormatter:         resourceFormatter,
 		ResourceSliceAPIAvailable: resourceSliceAPIAvailable,
 		ClusterProfileCRDPresent:  clusterProfileCRDPresent,
+		ServerVersionFetcher:      serverVersionFetcher,
 	}
 	if err := setupControllers(ctx, mgr, cCache, queues, &cfg, serverVersionFetcher, integrationManager, controllerOpts); err != nil {
 		return fmt.Errorf("unable to setup controllers: %w", err)
