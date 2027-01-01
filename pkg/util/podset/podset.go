@@ -23,9 +23,9 @@ import (
 )
 
 func FindPodSetByName(podSets []kueue.PodSet, name kueue.PodSetReference) *kueue.PodSet {
-	for _, podSet := range podSets {
-		if podSet.Name == name {
-			return &podSet
+	for i := range podSets {
+		if podSets[i].Name == name {
+			return new(podSets[i])
 		}
 	}
 	return nil
