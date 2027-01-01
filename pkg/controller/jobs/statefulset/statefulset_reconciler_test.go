@@ -198,6 +198,34 @@ func TestReconciler(t *testing.T) {
 				PodSets(*indexedPodSet.Clone().RequiredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).Obj()).
 				Conditions(pendingEvaluation, noReservation).Obj()},
 		},
+		"resume refreshes replica count when UnadmittedWorkloadsObservability is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TopologyAwareScheduling:          false,
+				features.UnadmittedWorkloadsObservability: false,
+			},
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(5).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(5).
+				Obj(),
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*indexedPodSet.Obj()).
+				Condition(onHold).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadPending, //nolint:staticcheck // SA1019: the deprecated reason is still set when UnadmittedWorkloadsObservability is disabled
+					Message: "Workload no longer on hold; waiting for quota reservation",
+				}).Obj()},
+		},
 		"pending workload refreshes required topology without scaling": {
 			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
 			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
