@@ -498,14 +498,14 @@ func TestPodSetsExecutorCount(t *testing.T) {
 			pods:      executorPods(corev1.PodRunning, executorIDs(1, 9)...),
 			wantCount: 8,
 		},
-		"elastic, spec.dynamicAllocation without minExecutors falls back to sparkConf": {
+		"elastic, SparkConf minExecutors does not floor running pod count": {
 			sparkApp: elasticSparkApp.Clone().
 				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true}).
 				SparkConf("spark.dynamicAllocation.minExecutors", "2").
 				AppState(sparkappv1beta2.ApplicationStateRunning).
 				Obj(),
 			pods:      append(executorPods(corev1.PodSucceeded, 1, 2), executorPods(corev1.PodRunning, 3)...),
-			wantCount: 2,
+			wantCount: 1,
 		},
 		// spark-operator passes no spec.dynamicAllocation field when it is disabled, so
 		// Spark runs with what spec.sparkConf says.
@@ -639,13 +639,13 @@ func TestPodSetsExecutorCount(t *testing.T) {
 			),
 			wantCount: 4,
 		},
-		"elastic, running below minExecutors: count stays at minExecutors": {
+		"elastic, running below minExecutors: counts active pods": {
 			sparkApp: elasticSparkApp.Clone().
 				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MinExecutors: new(int32(1))}).
 				AppState(sparkappv1beta2.ApplicationStateRunning).
 				Obj(),
 			pods:      executorPods(corev1.PodFailed, 1, 2),
-			wantCount: 1,
+			wantCount: 0,
 		},
 		"elastic, completed: does not fall back to initial executors": {
 			sparkApp: dynamicSparkApp.Clone().
@@ -723,22 +723,22 @@ func TestPodSetsExecutorCount(t *testing.T) {
 			pods:      executorPods(corev1.PodRunning, 1, 2),
 			wantCount: 4,
 		},
-		"elastic, completed: count stays at minExecutors": {
+		"elastic, completed: count follows the remaining pods": {
 			sparkApp: elasticSparkApp.Clone().
 				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MinExecutors: new(int32(1))}).
 				AppState(sparkappv1beta2.ApplicationStateCompleted).
 				Obj(),
 			pods:      executorPods(corev1.PodSucceeded, 1, 2),
-			wantCount: 1,
+			wantCount: 0,
 		},
-		"elastic, partial scale-up: minCount is the executor count": {
+		"elastic, partial scale-up: minCount is minExecutors": {
 			sparkApp:     partialSparkApp.Clone().Obj(),
 			pods:         partialExecutorPods,
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
 			wantCount:    3,
-			wantMinCount: new(int32(3)),
+			wantMinCount: new(int32(1)),
 		},
-		"elastic, partial scale-up, dynamic allocation in sparkConf: minCount is the executor count": {
+		"elastic, partial scale-up, dynamic allocation in sparkConf: minCount is minExecutors": {
 			sparkApp: partialSparkApp.Clone().
 				DynamicAllocation(nil).
 				SparkConf("spark.dynamicAllocation.enabled", "true").
@@ -748,25 +748,29 @@ func TestPodSetsExecutorCount(t *testing.T) {
 			pods:         partialExecutorPods,
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
 			wantCount:    3,
-			wantMinCount: new(int32(3)),
+			wantMinCount: new(int32(2)),
 		},
-		"elastic, partial scale-up without minExecutors: minCount is the executor count": {
+		"elastic, partial scale-up without minExecutors: minCount is the initial executor target": {
 			sparkApp: partialSparkApp.Clone().
-				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MaxExecutors: new(int32(4))}).
+				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{
+					Enabled:          true,
+					InitialExecutors: new(int32(2)),
+					MaxExecutors:     new(int32(4)),
+				}).
 				Obj(),
 			pods:         partialExecutorPods,
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
 			wantCount:    3,
-			wantMinCount: new(int32(3)),
+			wantMinCount: new(int32(2)),
 		},
-		"elastic, partial scale-up, minExecutors above maxExecutors: minCount is the executor count": {
+		"elastic, partial scale-up with minExecutors zero: minCount is zero": {
 			sparkApp: partialSparkApp.Clone().
-				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MinExecutors: new(int32(3)), MaxExecutors: new(int32(2))}).
+				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MinExecutors: new(int32(0)), MaxExecutors: new(int32(4))}).
 				Obj(),
 			pods:         partialExecutorPods,
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
 			wantCount:    3,
-			wantMinCount: new(int32(3)),
+			wantMinCount: new(int32(0)),
 		},
 		"elastic, partial scale-up, completed: minCount follows the count": {
 			sparkApp: partialSparkApp.Clone().
@@ -774,8 +778,16 @@ func TestPodSetsExecutorCount(t *testing.T) {
 				Obj(),
 			pods:         executorPods(corev1.PodSucceeded, 1, 2, 3),
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
-			wantCount:    1,
-			wantMinCount: new(int32(1)),
+			wantCount:    0,
+			wantMinCount: new(int32(0)),
+		},
+		"elastic, partial scale-up without dynamic allocation: minCount is unset": {
+			sparkApp: partialSparkApp.Clone().
+				DynamicAllocation(nil).
+				ExecutorInstances(5).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			wantCount:    5,
 		},
 		"elastic, partial scale-up gate disabled: atomic": {
 			sparkApp:  partialSparkApp.Clone().Obj(),
