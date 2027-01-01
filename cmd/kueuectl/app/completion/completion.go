@@ -28,7 +28,40 @@ import (
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
 )
 
-const completionLimit = 100
+const (
+	// completionLimit is the maximum number of names to offer.
+	completionLimit = 100
+	// completionPageSize is the kubectl default chunk size. Small pages would
+	// reach the client-side rate limit when there are many objects.
+	completionPageSize = 500
+)
+
+// completeNames returns up to completionLimit names that start with toComplete.
+// It lists page by page, because the names filtered by listNames and by
+// toComplete can be on any page. listNames returns the names on one page and
+// its continue token.
+func completeNames(toComplete string, listNames func(metav1.ListOptions) ([]string, string, error)) ([]string, cobra.ShellCompDirective) {
+	validArgs := []string{}
+	opts := metav1.ListOptions{Limit: completionPageSize}
+	for {
+		names, continueToken, err := listNames(opts)
+		if err != nil {
+			return []string{}, cobra.ShellCompDirectiveError
+		}
+		for _, name := range names {
+			if strings.HasPrefix(name, toComplete) {
+				validArgs = append(validArgs, name)
+			}
+		}
+		if len(validArgs) >= completionLimit {
+			return validArgs[:completionLimit], cobra.ShellCompDirectiveNoFileComp
+		}
+		if continueToken == "" {
+			return validArgs, cobra.ShellCompDirectiveNoFileComp
+		}
+		opts.Continue = continueToken
+	}
+}
 
 // SingleArg wraps a completion function so that it offers no suggestions once
 // a positional argument has already been provided. Use it for commands that
@@ -51,17 +84,19 @@ func NamespaceNameFunc(clientGetter clientgetter.ClientGetter) func(*cobra.Comma
 			return []string{}, cobra.ShellCompDirectiveError
 		}
 
-		list, err := clientSet.CoreV1().Namespaces().List(cmd.Context(), metav1.ListOptions{Limit: completionLimit})
-		if err != nil {
-			return []string{}, cobra.ShellCompDirectiveError
-		}
+		return completeNames(toComplete, func(opts metav1.ListOptions) ([]string, string, error) {
+			list, err := clientSet.CoreV1().Namespaces().List(cmd.Context(), opts)
+			if err != nil {
+				return nil, "", err
+			}
 
-		validArgs := make([]string, len(list.Items))
-		for i, ns := range list.Items {
-			validArgs[i] = ns.Name
-		}
+			names := make([]string, len(list.Items))
+			for i, ns := range list.Items {
+				names[i] = ns.Name
+			}
 
-		return validArgs, cobra.ShellCompDirectiveNoFileComp
+			return names, list.Continue, nil
+		})
 	}
 }
 
@@ -125,29 +160,31 @@ func WorkloadNameFunc(clientGetter clientgetter.ClientGetter, activeStatus *bool
 			return []string{}, cobra.ShellCompDirectiveError
 		}
 
-		list, err := clientSet.KueueV1beta2().Workloads(namespace).List(cmd.Context(), metav1.ListOptions{Limit: completionLimit})
-		if err != nil {
-			return []string{}, cobra.ShellCompDirectiveError
-		}
+		return completeNames(toComplete, func(opts metav1.ListOptions) ([]string, string, error) {
+			list, err := clientSet.KueueV1beta2().Workloads(namespace).List(cmd.Context(), opts)
+			if err != nil {
+				return nil, "", err
+			}
 
-		if activeStatus != nil {
-			filteredItems := make([]kueue.Workload, 0, len(list.Items))
+			if activeStatus != nil {
+				filteredItems := make([]kueue.Workload, 0, len(list.Items))
+				for _, wl := range list.Items {
+					if ptr.Deref(wl.Spec.Active, true) == *activeStatus {
+						filteredItems = append(filteredItems, wl)
+					}
+				}
+				list.Items = filteredItems
+			}
+
+			var names []string
 			for _, wl := range list.Items {
-				if ptr.Deref(wl.Spec.Active, true) == *activeStatus {
-					filteredItems = append(filteredItems, wl)
+				if !slices.Contains(args, wl.Name) {
+					names = append(names, wl.Name)
 				}
 			}
-			list.Items = filteredItems
-		}
 
-		var validArgs []string
-		for _, wl := range list.Items {
-			if !slices.Contains(args, wl.Name) {
-				validArgs = append(validArgs, wl.Name)
-			}
-		}
-
-		return validArgs, cobra.ShellCompDirectiveNoFileComp
+			return names, list.Continue, nil
+		})
 	}
 }
 
@@ -158,30 +195,32 @@ func ClusterQueueNameFunc(clientGetter clientgetter.ClientGetter, activeStatus *
 			return []string{}, cobra.ShellCompDirectiveError
 		}
 
-		list, err := clientSet.KueueV1beta2().ClusterQueues().List(cmd.Context(), metav1.ListOptions{Limit: completionLimit})
-		if err != nil {
-			return []string{}, cobra.ShellCompDirectiveError
-		}
-
-		if activeStatus != nil {
-			filteredItems := make([]kueue.ClusterQueue, 0, len(list.Items))
-			for _, cq := range list.Items {
-				stopPolicy := ptr.Deref(cq.Spec.StopPolicy, kueue.None)
-				if *activeStatus && stopPolicy == kueue.None {
-					filteredItems = append(filteredItems, cq)
-				} else if !*activeStatus && stopPolicy != kueue.None {
-					filteredItems = append(filteredItems, cq)
-				}
+		return completeNames(toComplete, func(opts metav1.ListOptions) ([]string, string, error) {
+			list, err := clientSet.KueueV1beta2().ClusterQueues().List(cmd.Context(), opts)
+			if err != nil {
+				return nil, "", err
 			}
-			list.Items = filteredItems
-		}
 
-		validArgs := make([]string, len(list.Items))
-		for i, cq := range list.Items {
-			validArgs[i] = cq.Name
-		}
+			if activeStatus != nil {
+				filteredItems := make([]kueue.ClusterQueue, 0, len(list.Items))
+				for _, cq := range list.Items {
+					stopPolicy := ptr.Deref(cq.Spec.StopPolicy, kueue.None)
+					if *activeStatus && stopPolicy == kueue.None {
+						filteredItems = append(filteredItems, cq)
+					} else if !*activeStatus && stopPolicy != kueue.None {
+						filteredItems = append(filteredItems, cq)
+					}
+				}
+				list.Items = filteredItems
+			}
 
-		return validArgs, cobra.ShellCompDirectiveNoFileComp
+			names := make([]string, len(list.Items))
+			for i, cq := range list.Items {
+				names[i] = cq.Name
+			}
+
+			return names, list.Continue, nil
+		})
 	}
 }
 
@@ -197,30 +236,32 @@ func LocalQueueNameFunc(clientGetter clientgetter.ClientGetter, activeStatus *bo
 			return []string{}, cobra.ShellCompDirectiveError
 		}
 
-		list, err := clientSet.KueueV1beta2().LocalQueues(namespace).List(cmd.Context(), metav1.ListOptions{Limit: completionLimit})
-		if err != nil {
-			return []string{}, cobra.ShellCompDirectiveError
-		}
-
-		if activeStatus != nil {
-			filteredItems := make([]kueue.LocalQueue, 0, len(list.Items))
-			for _, lq := range list.Items {
-				stopPolicy := ptr.Deref(lq.Spec.StopPolicy, kueue.None)
-				if *activeStatus && stopPolicy == kueue.None {
-					filteredItems = append(filteredItems, lq)
-				} else if !*activeStatus && stopPolicy != kueue.None {
-					filteredItems = append(filteredItems, lq)
-				}
+		return completeNames(toComplete, func(opts metav1.ListOptions) ([]string, string, error) {
+			list, err := clientSet.KueueV1beta2().LocalQueues(namespace).List(cmd.Context(), opts)
+			if err != nil {
+				return nil, "", err
 			}
-			list.Items = filteredItems
-		}
 
-		validArgs := make([]string, len(list.Items))
-		for i, lq := range list.Items {
-			validArgs[i] = lq.Name
-		}
+			if activeStatus != nil {
+				filteredItems := make([]kueue.LocalQueue, 0, len(list.Items))
+				for _, lq := range list.Items {
+					stopPolicy := ptr.Deref(lq.Spec.StopPolicy, kueue.None)
+					if *activeStatus && stopPolicy == kueue.None {
+						filteredItems = append(filteredItems, lq)
+					} else if !*activeStatus && stopPolicy != kueue.None {
+						filteredItems = append(filteredItems, lq)
+					}
+				}
+				list.Items = filteredItems
+			}
 
-		return validArgs, cobra.ShellCompDirectiveNoFileComp
+			names := make([]string, len(list.Items))
+			for i, lq := range list.Items {
+				names[i] = lq.Name
+			}
+
+			return names, list.Continue, nil
+		})
 	}
 }
 
@@ -231,16 +272,18 @@ func CohortNameFunc(clientGetter clientgetter.ClientGetter) func(*cobra.Command,
 			return []string{}, cobra.ShellCompDirectiveError
 		}
 
-		list, err := clientSet.KueueV1beta2().Cohorts().List(cmd.Context(), metav1.ListOptions{Limit: completionLimit})
-		if err != nil {
-			return []string{}, cobra.ShellCompDirectiveError
-		}
+		return completeNames(toComplete, func(opts metav1.ListOptions) ([]string, string, error) {
+			list, err := clientSet.KueueV1beta2().Cohorts().List(cmd.Context(), opts)
+			if err != nil {
+				return nil, "", err
+			}
 
-		validArgs := make([]string, len(list.Items))
-		for i, c := range list.Items {
-			validArgs[i] = c.Name
-		}
+			names := make([]string, len(list.Items))
+			for i, c := range list.Items {
+				names[i] = c.Name
+			}
 
-		return validArgs, cobra.ShellCompDirectiveNoFileComp
+			return names, list.Continue, nil
+		})
 	}
 }
