@@ -2177,15 +2177,21 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Conf
 		SyncingSource: r.cache.TrackInitialSync(source.TypedKind(mgr.GetCache(), &kueue.Workload{}, weh)),
 		handler:       weh,
 	}
+	opts := controller.Options{
+		NeedLeaderElection:      new(false),
+		MaxConcurrentReconciles: mgr.GetControllerOptions().GroupKindConcurrency[kueue.SchemeGroupVersion.WithKind("Workload").GroupKind().String()],
+		LogConstructor:          roletracker.NewLogConstructor(r.roleTracker, "workload-reconciler"),
+	}
+	if cfg.LeaderElection != nil && ptr.Deref(cfg.LeaderElection.LeaderElect, false) {
+		if err := enableWorkloadWarmup(mgr, &opts); err != nil {
+			return err
+		}
+	}
 	bld := builder.TypedControllerManagedBy[reconcile.Request](mgr).
 		Named("workload_controller").
 		WatchesRawSource(workloadSource).
 		WatchesRawSource(source.Channel(r.draReconcileChannel, deh)).
-		WithOptions(controller.Options{
-			NeedLeaderElection:      new(false),
-			MaxConcurrentReconciles: mgr.GetControllerOptions().GroupKindConcurrency[kueue.SchemeGroupVersion.WithKind("Workload").GroupKind().String()],
-			LogConstructor:          roletracker.NewLogConstructor(r.roleTracker, "workload-reconciler"),
-		}).
+		WithOptions(opts).
 		Watches(&corev1.LimitRange{}, ruh).
 		Watches(&nodev1.RuntimeClass{}, ruh).
 		Watches(&kueue.ClusterQueue{}, wqh).
@@ -2200,7 +2206,7 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Conf
 				Watches(&resourcev1.ResourceClaimTemplate{}, rcth)
 		}
 	}
-	return bld.Complete(WithLeadingManager(mgr, r, &kueue.Workload{}, cfg))
+	return bld.Complete(r)
 }
 
 // parseWorkloadTimeouts defines the workload timeouts either from workload
