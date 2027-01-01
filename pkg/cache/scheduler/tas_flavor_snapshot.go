@@ -1327,9 +1327,17 @@ func (s *TASFlavorSnapshot) BuildTopologyAssignmentsForPodSet(
 	result.Flavor = flavor
 
 	domainCounts := map[*domain]int32{}
+	var outside []string
 	for nodeName, count := range podsPerNode {
-		leafID := s.nodeToDomain[string(nodeName)]
-
+		// A node the snapshot excluded has no nodeToDomain entry. The map
+		// read then yields the zero domain ID. That ID is also a real leaf
+		// when a level label is present with an empty value, so a missing
+		// key must not index leaves.
+		leafID, found := s.nodeToDomain[string(nodeName)]
+		if !found {
+			outside = append(outside, string(nodeName))
+			continue
+		}
 		domain := &s.leaves[leafID].domain
 		if s.virtualHostname {
 			// The domain we read is not published.
@@ -1337,6 +1345,17 @@ func (s *TASFlavorSnapshot) BuildTopologyAssignmentsForPodSet(
 			domain = domain.parent
 		}
 		domainCounts[domain] += count
+	}
+	if len(outside) > 0 {
+		slices.Sort(outside)
+		// The node names stay out of the Workload condition. The simulator can
+		// pick a different node each cycle, and a changing message rewrites a
+		// pending Workload's status on every cycle.
+		s.log.V(1).Info("Simulated placement includes nodes outside the flavor topology",
+			"podSet", podSet.Name,
+			"nodes", outside)
+		result.FailureReason = outsideTopologyFailureReason
+		return result
 	}
 
 	tasAssignment := &utiltas.TopologyAssignment{}
@@ -1352,6 +1371,11 @@ func (s *TASFlavorSnapshot) BuildTopologyAssignmentsForPodSet(
 	result.TopologyAssignment = tasAssignment
 	return result
 }
+
+// outsideTopologyFailureReason is the Workload condition text. It does not
+// include node names, so a later cycle that selects different nodes does not
+// change the status.
+const outsideTopologyFailureReason = "pod placement includes nodes outside the flavor topology"
 
 func (s *TASFlavorSnapshot) getLevelRange() (int, int) {
 	levelsTotal := len(s.levelKeys)
