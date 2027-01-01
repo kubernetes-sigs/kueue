@@ -104,11 +104,13 @@ func TestSecondaryWebSocketInformersRespectWatchAuthorization(t *testing.T) {
 			primary: ClusterQueuesGVK(),
 			secondary: []secondaryWatch{
 				{gvk: LocalQueuesGVK(), gvr: LocalQueuesGVR()},
+				{gvk: ResourceFlavorsGVK(), gvr: ResourceFlavorsGVR()},
 			},
 			wantCalls: []authorizationv1.ResourceAttributes{
 				middleware.ResourceAccess("get", ClusterQueuesGVR(), "", "cq-a"),
 				middleware.ResourceAccess("watch", ClusterQueuesGVR(), "", "cq-a"),
 				middleware.ResourceAccess("watch", LocalQueuesGVR(), "", ""),
+				middleware.ResourceAccess("watch", ResourceFlavorsGVR(), "", ""),
 			},
 			wantErrorCalls: []authorizationv1.ResourceAttributes{
 				middleware.ResourceAccess("get", ClusterQueuesGVR(), "", "cq-a"),

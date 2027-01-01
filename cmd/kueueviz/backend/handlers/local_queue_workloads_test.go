@@ -49,6 +49,8 @@ func (f *fakeWorkloadClient) List(_ context.Context, list ctrlclient.ObjectList,
 	return nil
 }
 
+func (f *fakeWorkloadClient) GetAPIReader() ctrlclient.Reader { return f }
+
 func (f *fakeWorkloadClient) GetInformerForKind(_ context.Context, _ schema.GroupVersionKind, _ ...ctrlcache.InformerGetOption) (ctrlcache.Informer, error) {
 	return nil, nil
 }

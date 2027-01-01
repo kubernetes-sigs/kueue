@@ -19,14 +19,22 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
+
+// Each informer update can report a new transient error; limit the timer-driven retries that follow it.
+const maxPlacementRetries = 3
 
 // ClusterQueuesWebSocketHandler streams all cluster queues
 func (h *Handlers) ClusterQueuesWebSocketHandler() gin.HandlerFunc {
@@ -36,18 +44,35 @@ func (h *Handlers) ClusterQueuesWebSocketHandler() gin.HandlerFunc {
 }
 
 // ClusterQueueDetailsWebSocketHandler streams details for a specific cluster queue.
-// The LocalQueue informer follows cluster-wide watch permission.
+// Secondary informers are optional; placement reads require only get on the named flavor.
 func (h *Handlers) ClusterQueueDetailsWebSocketHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		clusterQueueName := c.Param("cluster_queue_name")
 		identity, _ := middleware.IdentityFromContext(c)
 		gvks := h.gvksWithAuthorizedSecondaryWatches(c, identity, []schema.GroupVersionKind{ClusterQueuesGVK()},
 			secondaryWatch{gvk: LocalQueuesGVK(), gvr: LocalQueuesGVR()},
+			secondaryWatch{gvk: ResourceFlavorsGVK(), gvr: ResourceFlavorsGVR()},
 		)
 
-		h.GenericWebSocketHandler(func(ctx context.Context) (any, error) {
-			return h.fetchClusterQueueDetails(ctx, clusterQueueName, identity)
-		}, gvks...)(c)
+		canWatchFlavors := slices.Contains(gvks, ResourceFlavorsGVK())
+		refresh := time.NewTimer(h.flavorRefreshInterval)
+		defer refresh.Stop()
+		retries := 0
+		h.webSocketHandler(func(ctx context.Context, timerRefresh bool) (any, error) {
+			data, retry, err := h.fetchClusterQueueDetails(ctx, clusterQueueName, identity)
+			if canWatchFlavors && timerRefresh {
+				retries++
+			} else {
+				retries = 0
+			}
+			// Get-only viewers refresh while idle. Watch-capable viewers normally wait for events.
+			if !canWatchFlavors || (retry && retries < maxPlacementRetries) {
+				refresh.Reset(h.flavorRefreshInterval)
+			} else {
+				refresh.Stop()
+			}
+			return data, err
+		}, refresh.C, gvks...)(c)
 	}
 }
 
@@ -97,12 +122,12 @@ func (h *Handlers) fetchClusterQueues(ctx context.Context) ([]map[string]any, er
 }
 
 // Fetch details for a specific cluster queue
-func (h *Handlers) fetchClusterQueueDetails(ctx context.Context, name string, identity middleware.Identity) (any, error) {
+func (h *Handlers) fetchClusterQueueDetails(ctx context.Context, name string, identity middleware.Identity) (map[string]any, bool, error) {
 	// Fetch the specific ClusterQueue
 	cq := &kueue.ClusterQueue{}
 	err := h.client.Get(ctx, ctrlclient.ObjectKey{Name: name}, cq)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching cluster queue %s: %w", name, err)
+		return nil, false, fmt.Errorf("error fetching cluster queue %s: %w", name, err)
 	}
 
 	var queuesUsingClusterQueue []map[string]any
@@ -111,7 +136,7 @@ func (h *Handlers) fetchClusterQueueDetails(ctx context.Context, name string, id
 	lql := &kueue.LocalQueueList{}
 	err = h.client.List(ctx, lql)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching local queues: %w", err)
+		return nil, false, fmt.Errorf("error fetching local queues: %w", err)
 	}
 
 	authCache := make(map[string]bool)
@@ -157,6 +182,11 @@ func (h *Handlers) fetchClusterQueueDetails(ctx context.Context, name string, id
 		omittedPanels = append(omittedPanels, "queues")
 	}
 
+	placement := h.referencedFlavorPlacement(ctx, cq, identity)
+	if placement.omitted {
+		omittedPanels = append(omittedPanels, "flavorPlacement")
+	}
+
 	// Build result with converted numeric resource values
 	result := map[string]any{
 		"metadata": cq.ObjectMeta,
@@ -176,9 +206,66 @@ func (h *Handlers) fetchClusterQueueDetails(ctx context.Context, name string, id
 			"flavorsReservation": convertFlavorsUsage(cq.Status.FlavorsReservation),
 			"fairSharing":        cq.Status.FairSharing,
 		},
-		"queues":        queuesUsingClusterQueue,
-		"omittedPanels": omittedPanels,
+		"queues":          queuesUsingClusterQueue,
+		"flavorPlacement": placement.byName,
+		"omittedPanels":   omittedPanels,
 	}
 
-	return result, nil
+	return result, placement.retry, nil
+}
+
+type flavorPlacement struct {
+	NodeLabels map[string]string `json:"nodeLabels,omitempty"`
+	NodeTaints []corev1.Taint    `json:"nodeTaints,omitempty"`
+}
+
+type placementLookup struct {
+	byName  map[string]flavorPlacement
+	omitted bool
+	retry   bool
+}
+
+// A denied or missing flavor remains omitted until something changes. Retry other
+// lookup errors (e.g. an unavailable API server), even if no informer event arrives.
+func (p *placementLookup) omit(err error) {
+	p.omitted = true
+	if err != nil && !apierrors.IsForbidden(err) && !apierrors.IsUnauthorized(err) && !apierrors.IsNotFound(err) {
+		p.retry = true
+	}
+}
+
+func (h *Handlers) referencedFlavorPlacement(ctx context.Context, cq *kueue.ClusterQueue, identity middleware.Identity) placementLookup {
+	// Bound the whole optional panel, not each flavor: a stalled API must not hold up quota data.
+	ctx, cancel := context.WithTimeout(ctx, h.flavorLookupTimeout)
+	defer cancel()
+	result := placementLookup{byName: make(map[string]flavorPlacement)}
+	seen := sets.New[string]()
+	for _, group := range cq.Spec.ResourceGroups {
+		for _, ref := range group.Flavors {
+			name := string(ref.Name)
+			if seen.Has(name) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				result.omit(err)
+				return result
+			}
+			seen.Insert(name)
+			if h.authorizer != nil {
+				allowed, err := h.authorizer.Authorize(ctx, identity, middleware.ResourceAccess("get", ResourceFlavorsGVR(), "", name))
+				if err != nil || !allowed {
+					result.omit(err)
+					continue
+				}
+			}
+			flavor := &kueue.ResourceFlavor{}
+			// A cached Get could start a cluster-wide ResourceFlavor informer.
+			if err := h.client.GetAPIReader().Get(ctx, ctrlclient.ObjectKey{Name: name}, flavor); err != nil {
+				result.omit(err)
+				continue
+			}
+			result.byName[name] = flavorPlacement{NodeLabels: flavor.Spec.NodeLabels, NodeTaints: flavor.Spec.NodeTaints}
+		}
+	}
+	return result
 }

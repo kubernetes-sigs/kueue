@@ -98,9 +98,17 @@ func (h *Handlers) gvksWithAuthorizedSecondaryWatches(c *gin.Context, identity m
 	return gvks
 }
 
+type streamFetcher func(ctx context.Context, timerRefresh bool) (any, error)
+
 // GenericWebSocketHandler creates a WebSocket endpoint with informer-based real-time updates
 // Accepts one or more GroupVersionKinds to watch for changes
 func (h *Handlers) GenericWebSocketHandler(dataFetcher func(ctx context.Context) (any, error), gvks ...schema.GroupVersionKind) gin.HandlerFunc {
+	return h.webSocketHandler(func(ctx context.Context, _ bool) (any, error) {
+		return dataFetcher(ctx)
+	}, nil, gvks...)
+}
+
+func (h *Handlers) webSocketHandler(dataFetcher streamFetcher, refresh <-chan time.Time, gvks ...schema.GroupVersionKind) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		startTime := time.Now()
 		slog.Debug("WebSocket handler started")
@@ -147,22 +155,22 @@ func (h *Handlers) GenericWebSocketHandler(dataFetcher func(ctx context.Context)
 		}()
 
 		// Send initial data
-		if err := h.sendData(ctx, conn, dataFetcher); err != nil {
+		if err := h.sendData(ctx, conn, dataFetcher, false); err != nil {
 			slog.Error("Error sending initial data", "error", err)
 			return
 		}
 
 		// Use informer-based updates for real-time streaming
-		h.handleInformerUpdates(ctx, conn, tokenStr, dataFetcher, gvks...)
+		h.handleInformerUpdates(ctx, conn, tokenStr, dataFetcher, refresh, gvks...)
 
 		slog.Debug("WebSocket handler completed", "duration", time.Since(startTime))
 	}
 }
 
 // sendData fetches and sends data through the WebSocket connection
-func (h *Handlers) sendData(ctx context.Context, conn *websocket.Conn, dataFetcher func(ctx context.Context) (any, error)) error {
+func (h *Handlers) sendData(ctx context.Context, conn *websocket.Conn, dataFetcher streamFetcher, timerRefresh bool) error {
 	fetchStart := time.Now()
-	data, err := dataFetcher(ctx)
+	data, err := dataFetcher(ctx, timerRefresh)
 	if err != nil {
 		return err
 	}
@@ -191,7 +199,14 @@ func (h *Handlers) sendData(ctx context.Context, conn *websocket.Conn, dataFetch
 
 // handleInformerUpdates uses Kubernetes informers to stream real-time changes
 // Supports watching multiple resource types by registering handlers for all provided GVKs
-func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Conn, token string, dataFetcher func(ctx context.Context) (any, error), gvks ...schema.GroupVersionKind) {
+func (h *Handlers) handleInformerUpdates(
+	ctx context.Context,
+	conn *websocket.Conn,
+	token string,
+	dataFetcher streamFetcher,
+	refresh <-chan time.Time,
+	gvks ...schema.GroupVersionKind,
+) {
 	// Channel to signal when debounced update should be sent
 	updateChan := make(chan struct{}, 1)
 
@@ -276,6 +291,7 @@ func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Co
 
 	// Handle updates from the informers
 	for {
+		var timerRefresh bool
 		select {
 		case <-ctx.Done():
 			return
@@ -299,12 +315,7 @@ func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Co
 				)
 				return
 			}
-		case <-updateChan:
-			if err := h.sendData(ctx, conn, dataFetcher); err != nil {
-				slog.Error("Error sending update", "error", err)
-				return
-			}
-
+			continue
 		case <-heartbeatTickerC:
 			if err := conn.WriteControl(
 				websocket.PingMessage,
@@ -314,6 +325,14 @@ func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Co
 				slog.Warn("Failed to send WebSocket heartbeat", "error", err)
 				return
 			}
+			continue
+		case <-updateChan:
+		case <-refresh:
+			timerRefresh = true
+		}
+		if err := h.sendData(ctx, conn, dataFetcher, timerRefresh); err != nil {
+			slog.Error("Error sending update", "error", err)
+			return
 		}
 	}
 }

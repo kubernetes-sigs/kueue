@@ -40,6 +40,8 @@ type fakeReaderClient struct {
 	informer ctrlcache.Informer
 }
 
+func (c fakeReaderClient) GetAPIReader() ctrlclient.Reader { return c.Reader }
+
 func (c fakeReaderClient) GetInformerForKind(_ context.Context, _ schema.GroupVersionKind, _ ...ctrlcache.InformerGetOption) (ctrlcache.Informer, error) {
 	return c.informer, nil
 }

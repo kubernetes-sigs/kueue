@@ -32,8 +32,8 @@ describe("Kueue Dashboard", () => {
       cy.contains("Local Queues Using This Cluster Queue").should("exist");
       cy.get("th").contains("Queue Name");
 
-      // Navigate to the first link in the table
-      cy.get("table").find("a").first().click();
+      cy.get('a[href="/local-queue/default/agi-model-queue"]').click();
+      cy.location("pathname").should("eq", "/local-queue/default/agi-model-queue");
     }
   );
 
@@ -198,13 +198,17 @@ describe("Kueue Dashboard", () => {
       cy.get("th").contains("Utilization");
 
       // Verify specific row data: default-flavor, cpu with 300m quota
-      cy.get('a[href="/resource-flavor/default-flavor"]').should("exist");
       cy.contains("td", "cpu").should("exist");
       cy.contains("td", "300m").should("exist");
 
       // Verify memory row exists
       cy.contains("td", "memory").should("exist");
       cy.contains("td", "300Mi").should("exist");
+
+      cy.get('[data-testid="resource-quotas-section"]')
+        .find('a[href="/resource-flavor/default-flavor"]')
+        .click();
+      cy.location("pathname").should("eq", "/resource-flavor/default-flavor");
     }
   );
 
