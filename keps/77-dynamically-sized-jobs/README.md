@@ -681,6 +681,9 @@ Here’s a structured and detailed **Graduation Criteria** section for KEP-77: *
 * [ ] Documentation with examples for users and integrators.
 * [x] E2e tests for scale-up, scale-down, slice replacement, sticky flavor.
 * [x] Old workload slice finished only after replacement slice is admitted.
+  Today this happens at quota reservation; finishing it only once the
+  replacement is `Admitted` ships under
+  `ElasticJobsViaWorkloadSlicesReplaceAtAdmission` (KEP-20859).
 
 #### GA (Stable)
 
@@ -720,6 +723,8 @@ TAS integration is gated separately via `ElasticJobsViaWorkloadSlicesWithTAS`
 * [ ] Re-evaluate full integration with required/preferred topology modes.
 * [ ] Re-evaluate handling scale-ups and scale-downs during node repair.
 * [x] Correct handling of rank-based ordering for scale-downs.
+* [ ] A pending TAS replacement slice is netted against ClusterQueue quota while the
+  predecessor keeps its topology usage (KEP-20859, Part 3).
 
 ### `ElasticJobsViaWorkloadSlicesForSparkApplication` Graduation Criteria
 
