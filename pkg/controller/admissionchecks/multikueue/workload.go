@@ -1897,10 +1897,6 @@ func needsDelayedTopologyUpdate(local, remote *kueue.Workload) bool {
 			continue
 		}
 
-		if localPSA.TopologyAssignment == nil {
-			return true
-		}
-
 		if localPSA.DelayedTopologyRequest != nil &&
 			*localPSA.DelayedTopologyRequest == kueue.DelayedTopologyRequestStatePending {
 			return true
