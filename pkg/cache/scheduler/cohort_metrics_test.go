@@ -1258,6 +1258,24 @@ func TestCohortAdmittedWorkloadsFollowHierarchyChanges(t *testing.T) {
 			want:        map[kueue.CohortReference]int{"x": 5, "y": 0, "z": 2},
 			wantNoGauge: []kueue.CohortReference{"y"},
 		},
+		"cohort below a cycle becomes a root": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("x").Parent("y").Obj(),
+				utiltestingapi.MakeCohort("y").Parent("x").Obj(),
+				utiltestingapi.MakeCohort("c").Parent("x").Obj(),
+			},
+			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("c").Obj()},
+			workloads: []*kueue.Workload{
+				cq1Workload.Clone().Name("cq1-wl-0").Obj(),
+				cq1Workload.Clone().Name("cq1-wl-1").Obj(),
+			},
+			change: func(t *testing.T, _ logr.Logger, cache *Cache) {
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("c").Obj()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: map[kueue.CohortReference]int{"x": 0, "y": 0, "c": 2},
+		},
 		"cohort added with a parent after its cluster queue has workloads": {
 			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("c").Obj()},
 			workloads: []*kueue.Workload{
@@ -1294,6 +1312,32 @@ func TestCohortAdmittedWorkloadsFollowHierarchyChanges(t *testing.T) {
 			},
 			want:        map[kueue.CohortReference]int{"a": 0, "x": 3, "y": 3},
 			wantNoGauge: []kueue.CohortReference{"a"},
+		},
+		"idle cluster queue added to a nested cohort": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("child").Parent("root").Obj(),
+			},
+			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("child").Obj()},
+			change: func(t *testing.T, _ logr.Logger, cache *Cache) {
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("child").Parent("root").Obj()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: map[kueue.CohortReference]int{"child": 0, "root": 0},
+		},
+		"idle cluster queue added to a cohort cycle": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("a").Parent("b").Obj(),
+				utiltestingapi.MakeCohort("b").Parent("a").Obj(),
+			},
+			change: func(t *testing.T, _ logr.Logger, cache *Cache) {
+				if err := cache.AddClusterQueue(t.Context(), cq1.Clone().Cohort("a").Obj()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want:        map[kueue.CohortReference]int{"a": 0, "b": 0},
+			wantNoGauge: []kueue.CohortReference{"a", "b"},
 		},
 		"without custom labels the single series stays the cohort count": {
 			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
@@ -1509,6 +1553,29 @@ func TestCohortAdmittedWorkloadsCustomLabelsCountMatchingClusterQueues(t *testin
 				{labels: cohortOnly("a"), value: 1},
 			},
 		},
+		"weight change under an implicit parent with no other child keeps its count": {
+			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Parent("implicit").Obj()},
+			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},
+			workloads: []*kueue.Workload{
+				baseWorkload.Clone().Name("wl1").Obj(),
+				baseWorkload.Clone().Name("wl2").Obj(),
+			},
+			change: func(t *testing.T, log logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("a").Parent("implicit").FairWeight(resource.MustParse("2")).Obj()); err != nil {
+					t.Fatal(err)
+				}
+				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl2")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantValues: []struct {
+				labels map[string]string
+				value  float64
+			}{
+				{labels: teamLabels("a", "alpha"), value: 1},
+				{labels: teamLabels("implicit", "alpha"), value: 1},
+			},
+		},
 		"ancestor subtree counts only matching cluster queues": {
 			cohorts: []*kueue.Cohort{
 				utiltestingapi.MakeCohort("root").Obj(),
@@ -1573,13 +1640,13 @@ func TestCohortAdmittedWorkloadsCustomLabelsCountMatchingClusterQueues(t *testin
 					Obj(), now).AdmittedAt(true, now).Obj(),
 			},
 			change: func(t *testing.T, _ logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
-				// Reconcile the root so reportTreeAdmittedActiveWorkloads runs the
+				// Change the root so reportTreeAdmittedActiveWorkloads runs the
 				// one-pass rebuild instead of the per-ClusterQueue walk.
 				// Clear first so wantValues cannot pass on leftover setup series.
 				for _, name := range []kueue.CohortReference{"child", "root"} {
 					kueuemetrics.ClearCohortSubtreeAdmittedActiveWorkloads(name)
 				}
-				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("root").Obj()); err != nil {
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("root").FairWeight(resource.MustParse("2")).Obj()); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -1628,7 +1695,7 @@ func TestCohortAdmittedWorkloadsCustomLabelsCountMatchingClusterQueues(t *testin
 				for _, name := range []kueue.CohortReference{"left", "right", "root"} {
 					kueuemetrics.ClearCohortSubtreeAdmittedActiveWorkloads(name)
 				}
-				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("root").Obj()); err != nil {
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("root").FairWeight(resource.MustParse("2")).Obj()); err != nil {
 					t.Fatal(err)
 				}
 			},
