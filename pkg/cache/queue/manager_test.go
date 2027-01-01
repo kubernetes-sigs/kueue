@@ -427,9 +427,9 @@ func TestAddLocalQueue_DRAReconcileChannelGuaranteedDelivery(t *testing.T) {
 }
 
 // TestRequeueWorkloadDRAStaleCharges verifies that a requeued DRA-backed
-// workload is never queued with quota charges preprocessed for an older
-// generation. DRA charges live only in the Info, they cannot be rebuilt from
-// the spec, so requeue hands such a workload back to the workload controller.
+// workload is never queued with quota charges preprocessed for a different
+// generation or effective PodSet size. DRA charges live only in the Info.
+// Requeue hands the workload back to the controller to recompute them.
 func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 	const probe = workload.EquivalenceHash("probe-hash")
 	claimTmpl := "claim-tmpl"
@@ -447,7 +447,9 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 	}}
 
 	cases := map[string]struct {
-		draIntegration bool
+		draIntegration     bool
+		clearReclaimable   bool
+		disableReclaimable bool
 		// clientGeneration is the newest object, the one requeue fetches.
 		clientGeneration  int64
 		refreshCharges    bool
@@ -465,6 +467,27 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 			requeueReason:     RequeueReasonGeneric,
 			wantRequeued:      true,
 			wantTotalRequests: gpuCharge,
+		},
+		"hands back a two-pod workload when its reclaimed pod is needed again": {
+			draIntegration:     true,
+			clearReclaimable:   true,
+			clientGeneration:   1,
+			requeueReason:      RequeueReasonGeneric,
+			wantSentGeneration: 1,
+		},
+		"ignores changes to reclaimed counts when the gate is disabled": {
+			draIntegration:     true,
+			clearReclaimable:   true,
+			disableReclaimable: true,
+			clientGeneration:   1,
+			requeueReason:      RequeueReasonGeneric,
+			wantRequeued:       true,
+			wantTotalRequests: []workload.PodSetResources{{
+				Name:           kueue.DefaultPodSetName,
+				Requests:       resources.NewRequestsFromMap(map[corev1.ResourceName]int64{"gpu": 2}),
+				PerPodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{"gpu": 1}),
+				Count:          2,
+			}},
 		},
 		"keeps charges refreshed while the workload is inflight": {
 			draIntegration:    true,
@@ -506,6 +529,7 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, tc.draIntegration)
+			features.SetFeatureGateDuringTest(t, features.ReclaimablePods, !tc.disableReclaimable)
 			ctx, log := utiltesting.ContextWithLog(t)
 
 			// The pod spec carries a resourceClaim, so the workload is DRA-backed; the
@@ -515,6 +539,10 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 					ResourceClaims: []corev1.PodResourceClaim{{Name: "rc", ResourceClaimTemplateName: &claimTmpl}},
 				}).Obj(),
 			).Obj()
+			if tc.clearReclaimable {
+				wl.Spec.PodSets[0].Count = 2
+				wl.Status.ReclaimablePods = []kueue.ReclaimablePod{{Name: kueue.DefaultPodSetName, Count: 1}}
+			}
 			peer := wl.DeepCopy()
 			peer.Name = "peer"
 			clientWl := wl.DeepCopy()
@@ -524,6 +552,7 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 			lq := utiltestingapi.MakeLocalQueue("lq", defaultNamespace).ClusterQueue("cq").Obj()
 			kClient := utiltesting.NewClientBuilder().
 				WithObjects(clientWl, lq).
+				WithStatusSubresource(clientWl).
 				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
 				Build()
 			// Keep the queued object at the version the client actually stored.
@@ -567,6 +596,17 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 				t.Fatal("expected to pop workload")
 			}
 			inflight := &head.Info
+			if tc.clearReclaimable {
+				if !tc.disableReclaimable && (len(inflight.TotalRequests) != 1 || inflight.TotalRequests[0].Count != 1) {
+					t.Fatalf("expected a one-pod charge before requeue, got %v", inflight.TotalRequests)
+				}
+				// Clear the count while the workload is checked out, before the
+				// controller has a chance to push the new charges to the queue.
+				storedWl.Status.ReclaimablePods = nil
+				if err := kClient.Status().Update(ctx, storedWl); err != nil {
+					t.Fatalf("clearing reclaimable pods: %v", err)
+				}
+			}
 			if tc.refreshCharges {
 				if tc.requeueReason == RequeueReasonNoFit {
 					peerCharges := workload.WithPreprocessedDRAResources(
@@ -628,10 +668,31 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 				t.Errorf("queued TotalRequests (-want,+got):\n%s", diff)
 			}
 
+			if tc.clearReclaimable && !tc.disableReclaimable {
+				if next := manager.PopFrom("cq"); next != nil {
+					t.Errorf("stale next head: spec=%d, reclaimable=%v, charged count=%d", next.Obj.Spec.PodSets[0].Count, next.Obj.Status.ReclaimablePods, next.TotalRequests[0].Count)
+				}
+			}
 			var gotSentGeneration int64
 			select {
 			case ev := <-draCh:
 				gotSentGeneration = ev.Object.Generation
+				if tc.clearReclaimable {
+					if len(ev.Object.Status.ReclaimablePods) != 0 {
+						t.Error("controller received stale reclaimable counts")
+					}
+					if err := manager.AddOrUpdateWorkload(ctx, log, ev.Object, charges); err != nil {
+						t.Fatal(err)
+					}
+					next := manager.PopFrom("cq")
+					if next == nil || len(next.TotalRequests) != 1 {
+						t.Fatal("expected one PodSet after controller preprocessing")
+					}
+					got := next.TotalRequests[0]
+					if got.Count != 2 || !resources.Equal(got.Requests, gpuCharge[0].Requests.ScaledUp(2)) {
+						t.Errorf("expected two pods and two GPUs after preprocessing, got %v", got)
+					}
+				}
 			default:
 			}
 			if gotSentGeneration != tc.wantSentGeneration {

@@ -841,7 +841,7 @@ func (m *Manager) RequeueWorkload(ctx context.Context, info *workload.Info, reas
 	requeued, draWorkload := m.requeueWorkloadLocked(ctx, info, reason, quotaReservedReason)
 	if draWorkload != nil {
 		m.draReconcileChannel <- event.TypedGenericEvent[*kueue.Workload]{Object: draWorkload}
-		ctrl.LoggerFrom(ctx).V(4).Info("Sent DRA workload to reconcile channel due to a generation change while inflight",
+		ctrl.LoggerFrom(ctx).V(4).Info("Sent DRA workload to reconcile channel because its quota inputs changed while inflight",
 			"workload", klog.KObj(draWorkload), "generation", draWorkload.Generation)
 	}
 	return requeued
@@ -909,7 +909,10 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		// for extended resources, where a DeviceClass change moves the charge with
 		// metadata.generation untouched; the reconcile that follows such a change
 		// re-pushes the workload with the current charges.
-		if features.Enabled(features.KueueDRAIntegration) && info.Obj.Generation != w.Generation {
+		// Reclaimable counts change the effective PodSet size without bumping
+		// generation. Preserving the old total would charge the wrong pod count.
+		if features.Enabled(features.KueueDRAIntegration) && (info.Obj.Generation != w.Generation ||
+			(features.Enabled(features.ReclaimablePods) && !workload.ReclaimablePodsAreEqual(info.Obj.Status.ReclaimablePods, w.Status.ReclaimablePods))) {
 			return false, w.DeepCopy()
 		}
 		// AddOrUpdateWorkload updates the LocalQueue's copy even while the
