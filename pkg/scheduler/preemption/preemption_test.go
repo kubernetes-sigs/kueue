@@ -72,6 +72,7 @@ var snapCmpOpts = cmp.Options{
 		"nodesSnapshot",
 		"candidateOrderCache",
 		"residualTASPods",
+		"stuckResidualTASPodCutoff",
 	),
 	cmp.AllowUnexported(hierarchy.Manager[*schdcache.ClusterQueueSnapshot, *schdcache.CohortSnapshot]{}),
 	cmpopts.IgnoreFields(hierarchy.Manager[*schdcache.ClusterQueueSnapshot, *schdcache.CohortSnapshot]{}, "cohortFactory"),

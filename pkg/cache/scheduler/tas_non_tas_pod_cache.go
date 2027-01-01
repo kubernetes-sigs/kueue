@@ -20,6 +20,7 @@ import (
 	"iter"
 	"maps"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -85,7 +86,9 @@ type tasPodUsageValue struct {
 	ownerKind            string
 	ownerAPIVersion      string
 	deleting             bool
-	releasing            bool
+	// deletionDeadline is the Pod's deletionTimestamp, the end of its grace period.
+	deletionDeadline time.Time
+	releasing        bool
 }
 
 type releasedTASWorkload struct {
@@ -209,7 +212,10 @@ func (n *nonTasUsageCache) updateTASPodUsage(pod *corev1.Pod, log logr.Logger) s
 		n.removeDeletedPodIntent(key, old.podUID)
 	}
 	n.markResidualTASPod(*value)
-	if oldNode != value.node || identityChanged ||
+	// A shortened grace period makes the Pod count as stuck sooner, so the
+	// Workloads waiting for it are retried sooner.
+	deadlineMovedEarlier := hadOld && value.deletionDeadline.Before(old.deletionDeadline)
+	if oldNode != value.node || identityChanged || deadlineMovedEarlier ||
 		(hadOld && (old.deleting != value.deleting || old.podSet != value.podSet ||
 			old.nodeSelectorHostname != value.nodeSelectorHostname || requestsDecreased(old.usage, value.usage))) {
 		return oldNode
@@ -221,8 +227,11 @@ func newTASPodUsageValue(pod *corev1.Pod) *tasPodUsageValue {
 	value := &tasPodUsageValue{
 		podKey: client.ObjectKeyFromObject(pod), node: pod.Spec.NodeName,
 		usage: resources.NewRequestsFromPodSpec(&pod.Spec), podUID: pod.UID,
-		deleting: pod.DeletionTimestamp != nil,
+		deleting: !pod.DeletionTimestamp.IsZero(),
 		podSet:   utilpod.PodSetName(pod), nodeSelectorHostname: utiltas.PodNodeSelectorHostname(pod),
+	}
+	if value.deleting {
+		value.deletionDeadline = pod.DeletionTimestamp.Time
 	}
 	if name := pod.Annotations[kueue.WorkloadAnnotation]; name != "" {
 		value.workload = workload.NewReference(pod.Namespace, name)
