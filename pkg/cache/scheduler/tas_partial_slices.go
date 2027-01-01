@@ -225,7 +225,7 @@ func (s *TASFlavorSnapshot) canHostTail(d *domain) bool {
 // number of whole slices they hold next to it, breaking ties by their whole
 // slice capacity because candidates are ordered whole-slice descending.
 func (s *TASFlavorSnapshot) findBestFitDomainForSlicesWithTail(domains []*domain, sliceCount int32, leaderCount int32) *domain {
-	candidates := s.topAffinityTierDomains(domains)
+	candidates := s.topAffinityTierDomains(domains, leaderObligation(leaderCount > 0))
 	bestDomain := candidates[0]
 	bestTailCount := int32(math.MaxInt32)
 	bestWholeCount := int32(math.MaxInt32)

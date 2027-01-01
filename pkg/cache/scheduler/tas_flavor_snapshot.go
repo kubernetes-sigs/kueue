@@ -142,6 +142,11 @@ type domainState struct {
 	// take. The device check sets it.
 	devicePodLimit devicePodLimit
 
+	// leaderAffinityScore is the affinityScore of the group's leader on the node. For
+	// non-leaf domains, it is the highest score among the children that can host the
+	// leader, because the leader lands on a single node.
+	leaderAffinityScore int64
+
 	// spread is how much of this domain, and of its parent, the PodSet group
 	// being placed already occupies. The two are a rule's numerator and
 	// denominator, so they are only ever assigned together, by
@@ -180,6 +185,18 @@ func (s *domainState) capPodCount(obligation obligationMask) {
 	if limit := s.deviceLimit(); limit.bounded {
 		s.podCount[obligation] = min(s.podCount[obligation], limit.pods[obligation])
 	}
+}
+
+// totalAffinityScore is what domains are ranked by for the given obligation. The
+// leader's score counts only while the leader is still being placed
+// (obligation.hasLeader()) and only where the leader has room, so a domain that
+// cannot host it does not win on its preference, and once the leader is placed the
+// remaining workers are ranked by their own preference alone.
+func (s *domainState) totalAffinityScore(obligation obligationMask) int64 {
+	if !obligation.hasLeader() || s.leaderCount == 0 {
+		return s.affinityScore
+	}
+	return s.affinityScore + s.leaderAffinityScore
 }
 
 func (s *domainState) sliceCapacity(obligations obligationMask) int32 {
@@ -379,8 +396,7 @@ type podSetMatchKey struct {
 type matchingLeavesCacheEntry struct {
 	leaves []simulator.MatchedCandidate
 	// affinityScores are the scores of leaves, by index. The leaves read their score
-	// from domain state, which every pass clears. The leader's entry has none, because
-	// only its leaves are read.
+	// from domain state, which every pass clears.
 	affinityScores []int64
 	// devicePodLimits are the device check's limits of leaves, by index, kept for the
 	// same reason as the scores.
@@ -2091,15 +2107,15 @@ func (s *TASFlavorSnapshot) tryBalancedPlacement(state *findTopologyAssignmentSt
 // descendToLeaves narrows currFitDomain down to the lowest topology level.
 func (s *TASFlavorSnapshot) descendToLeaves(currFitDomain []*domain, fitLevelIdx int, useBalancedPlacement bool, state *findTopologyAssignmentState) []*domain {
 	// if unconstrained is set, we'll only do it once
-	currFitDomain = s.updateCountsToMinimumGeneric(currFitDomain, state.count, state.leaderCount, state.shape(), state.unconstrained, true)
+	currFitDomain = s.updateCountsToMinimumGeneric(currFitDomain, state.count, state.leaderCount, state.shape(), state.unconstrained, true, state.spreadRules)
 	currentLevelIdx := fitLevelIdx
 	for ; currentLevelIdx < min(len(s.domainsPerLevel)-1, state.sliceLevelIdx) && !useBalancedPlacement; currentLevelIdx++ {
 		// If we are "above" the requested slice topology level and we don't run the balanced placement algorithm,
 		// we're greedily assigning pods/slices to all domains without checking what we've assigned to parent domains.
 		// Parent domainStates already hold assigned counts from updateCountsToMinimumGeneric above, so skip ancestor tie-breaking here.
 		lowerDomains := s.lowerLevelDomains(currFitDomain)
-		sortedLowerDomains := s.sortedDomainsWithAncestorTieBreak(lowerDomains, obligationNone, state.unconstrained, false, state.spreadRules)
-		currFitDomain = s.updateCountsToMinimumGeneric(sortedLowerDomains, state.count, state.leaderCount, state.shape(), state.unconstrained, true)
+		sortedLowerDomains := s.sortedDomainsWithAncestorTieBreak(lowerDomains, obligationNone, leaderObligation(state.leaderCount > 0), state.unconstrained, false, state.spreadRules)
+		currFitDomain = s.updateCountsToMinimumGeneric(sortedLowerDomains, state.count, state.leaderCount, state.shape(), state.unconstrained, true, state.spreadRules)
 	}
 
 	for ; currentLevelIdx < len(s.domainsPerLevel)-1; currentLevelIdx++ {
@@ -2126,7 +2142,7 @@ func (s *TASFlavorSnapshot) assignToChildDomains(currFitDomain []*domain, curren
 	}
 	newCurrFitDomain := make([]*domain, 0)
 	for _, domain := range currFitDomain {
-		sortedLowerDomains := s.sortedDomains(domain.children, obligationNone, state.unconstrained, state.spreadRules)
+		sortedLowerDomains := s.sortedDomainsRankingLeaderAffinity(domain.children, leaderObligation(s.domainStateOf(domain).leaderCount > 0), state.unconstrained, state.spreadRules)
 
 		if sliceSizeOnLevel > 1 {
 			s.recomputeSliceCounts(sortedLowerDomains, sliceSizeOnLevel, state.leaderCount)
@@ -2144,6 +2160,7 @@ func (s *TASFlavorSnapshot) assignToChildDomains(currFitDomain []*domain, curren
 			sliceShape{size: sliceSizeOnLevel},
 			state.unconstrained,
 			sliceSizeOnLevel > 1,
+			state.spreadRules,
 		)
 		newCurrFitDomain = append(newCurrFitDomain, addCurrFitDomain...)
 	}
@@ -2413,7 +2430,7 @@ func (s *TASFlavorSnapshot) findBestFitDomainForSlices(domains []*domain, sliceC
 type domainCountFunc func(d *domain) int32
 
 func (s *TASFlavorSnapshot) findBestFitDomainBy(domains []*domain, needed int32, countForDomain domainCountFunc, leaderCount int32) *domain {
-	candidates := s.topAffinityTierDomains(domains)
+	candidates := s.topAffinityTierDomains(domains, leaderObligation(leaderCount > 0))
 	bestDomain := candidates[0]
 	bestDomainCount := int32(math.MaxInt32)
 	found := false
@@ -2698,13 +2715,13 @@ func (s *TASFlavorSnapshot) selectSliceDomain(sel *domainSelection, candidates [
 // consecutive matches from the beginning and truncates the slice as soon as the score drops.
 // This prevents the capacity-focused BestFit algorithm from optimizing across affinity tiers,
 // guaranteeing that affinity scores take absolute precedence over capacity minimization.
-func (s *TASFlavorSnapshot) topAffinityTierDomains(candidates []*domain) []*domain {
+func (s *TASFlavorSnapshot) topAffinityTierDomains(candidates []*domain, obligation obligationMask) []*domain {
 	if !features.Enabled(features.TASRespectNodeAffinityPreferred) || len(candidates) == 0 {
 		return candidates
 	}
-	score := s.domainStateOf(candidates[0]).affinityScore
+	score := s.domainStateOf(candidates[0]).totalAffinityScore(obligation)
 	for i, c := range candidates {
-		if s.domainStateOf(c).affinityScore != score {
+		if s.domainStateOf(c).totalAffinityScore(obligation) != score {
 			return candidates[:i]
 		}
 	}
@@ -2831,7 +2848,15 @@ func (s *TASFlavorSnapshot) prioritizeLeaderDomain(domains []*domain, count, lea
 // The shape's partial slice is placed alongside the whole ones. It is empty
 // unless slices are being distributed and the PodSet count is not a multiple of
 // the slice size.
-func (s *TASFlavorSnapshot) updateCountsToMinimumGeneric(domains []*domain, count int32, leaderCount int32, shape sliceShape, unconstrained bool, distributeSlices bool) []*domain {
+func (s *TASFlavorSnapshot) updateCountsToMinimumGeneric(
+	domains []*domain,
+	count int32,
+	leaderCount int32,
+	shape sliceShape,
+	unconstrained bool,
+	distributeSlices bool,
+	spreadRules map[int]utiltas.SpreadingRule,
+) []*domain {
 	domains = s.prioritizeLeaderDomain(domains, count, leaderCount, shape, distributeSlices)
 	result := make([]*domain, 0)
 	remainingPrimary := count
@@ -2839,6 +2864,7 @@ func (s *TASFlavorSnapshot) updateCountsToMinimumGeneric(domains []*domain, coun
 		remainingPrimary = count / shape.size
 	}
 	remainingLeaderCount := leaderCount
+	leaderPending := leaderCount > 0 && features.Enabled(features.TASRespectNodeAffinityPreferred)
 	// The partial slice is only tracked while whole slices are distributed.
 	// Below the slice level the pods of the domain holding it, including its
 	// own, are distributed one by one.
@@ -2849,7 +2875,8 @@ func (s *TASFlavorSnapshot) updateCountsToMinimumGeneric(domains []*domain, coun
 		sliceSize = shape.size
 	}
 
-	for i, dom := range domains {
+	for i := 0; i < len(domains); i++ {
+		dom := domains[i]
 		if tailPending && !tailHosted {
 			if tailDom, ok := s.closingDomainWithTail(domains[i:], remainingPrimary, remainingLeaderCount, shape, unconstrained); ok {
 				return append(result, tailDom)
@@ -2868,6 +2895,13 @@ func (s *TASFlavorSnapshot) updateCountsToMinimumGeneric(domains []*domain, coun
 		tailHosted = tailHosted || (tailPending && s.hostsTailWithAssignedSlices(d))
 		if completed {
 			return s.finishSliceDistribution(result, domains, shape, count, tailPending)
+		}
+		if leaderPending && remainingLeaderCount == 0 && i+1 < len(domains) {
+			// The leader is placed, so the leader's preferred affinity no longer
+			// applies and the remaining domains are ranked for the workers alone.
+			leaderPending = false
+			rest := s.sortedDomains(domains[i+1:], obligationNone, unconstrained, spreadRules)
+			domains = append(slices.Clone(domains[:i+1]), rest...)
 		}
 	}
 	// Error logs are not verbosity-gated; dumping leaves scales with cluster size.
@@ -3012,7 +3046,7 @@ func domainIDs(domains []*domain) []string {
 //
 // The sorting criteria are, in order:
 // - `leaderCount` (descending), only when the obligation includes the leader
-// - `affinityScore` (descending), only when TASRespectNodeAffinityPreferred is enabled
+// - `affinityScore` (descending), only when TASRespectNodeAffinityPreferred is enabled; the leader's score is added only while the leader is being placed
 // - `sliceCount[obligation]`: descending for BestFit, ascending for LeastFreeCapacity
 // - `podCount[obligation.podIndex()]` (ascending)
 // - ancestor free capacity (ascending), only when TASAncestorCapacityTieBreak is enabled, without the leader obligation when neither domain can host the leader
@@ -3023,13 +3057,26 @@ func domainIDs(domains []*domain) []string {
 // Any spreadRules are applied last and take precedence over all of the above,
 // so a domain does not win a spreading decision just by having more room.
 func (s *TASFlavorSnapshot) sortedDomains(domains []*domain, obligation obligationMask, unconstrained bool, spreadRules map[int]utiltas.SpreadingRule) []*domain {
-	return s.sortedDomainsWithAncestorTieBreak(domains, obligation, unconstrained, features.Enabled(features.TASAncestorCapacityTieBreak), spreadRules)
+	return s.sortedDomainsWithAncestorTieBreak(domains, obligation, obligation, unconstrained, features.Enabled(features.TASAncestorCapacityTieBreak), spreadRules)
+}
+
+// sortedDomainsRankingLeaderAffinity sorts like sortedDomains with obligationNone, except
+// that the preferred affinity score is read with affinityObligation. Passing the leader
+// obligation while the leader is still being placed makes the leader's preferred affinity
+// count, without changing how the domains are ranked by capacity.
+func (s *TASFlavorSnapshot) sortedDomainsRankingLeaderAffinity(domains []*domain, affinityObligation obligationMask, unconstrained bool, spreadRules map[int]utiltas.SpreadingRule) []*domain {
+	return s.sortedDomainsWithAncestorTieBreak(domains, obligationNone, affinityObligation, unconstrained, features.Enabled(features.TASAncestorCapacityTieBreak), spreadRules)
 }
 
 // sortedDomainsWithAncestorTieBreak sorts domains using BestFit or LeastFreeCapacity
 // and optionally breaks equal-capacity ties by comparing ancestor free capacity
 // bottom-up when packAncestors is true.
-func (s *TASFlavorSnapshot) sortedDomainsWithAncestorTieBreak(domains []*domain, obligation obligationMask, unconstrained, packAncestors bool, spreadRules map[int]utiltas.SpreadingRule) []*domain {
+func (s *TASFlavorSnapshot) sortedDomainsWithAncestorTieBreak(
+	domains []*domain,
+	obligation, affinityObligation obligationMask,
+	unconstrained, packAncestors bool,
+	spreadRules map[int]utiltas.SpreadingRule,
+) []*domain {
 	isLeastFreeCapacity := useLeastFreeCapacityAlgorithm(unconstrained)
 	respectNodeAffinityPreferred := features.Enabled(features.TASRespectNodeAffinityPreferred)
 	podIdx := obligation.podIndex()
@@ -3040,8 +3087,8 @@ func (s *TASFlavorSnapshot) sortedDomainsWithAncestorTieBreak(domains []*domain,
 			return cmp.Compare(bDomainState.leaderCount, aDomainState.leaderCount)
 		}
 
-		if respectNodeAffinityPreferred && aDomainState.affinityScore != bDomainState.affinityScore {
-			return cmp.Compare(bDomainState.affinityScore, aDomainState.affinityScore)
+		if respectNodeAffinityPreferred && aDomainState.totalAffinityScore(affinityObligation) != bDomainState.totalAffinityScore(affinityObligation) {
+			return cmp.Compare(bDomainState.totalAffinityScore(affinityObligation), aDomainState.totalAffinityScore(affinityObligation))
 		}
 
 		if aDomainState.sliceCount[obligation] != bDomainState.sliceCount[obligation] {
@@ -3236,7 +3283,8 @@ func (s *TASFlavorSnapshot) buildPodRequirements(info podset.PodSetInfo, podSet 
 	return podRequirements, nil
 }
 
-// fillLeaderFeasibleLeaves records which leaves suit the leader. It asks about every
+// fillLeaderFeasibleLeaves records which leaves suit the leader and the leader's
+// preferred affinity score on them. It asks about every
 // leaf rather than only the workers', because the group shares the domain the assignment
 // names, not the leaf: with a required level above the leaf, or with the hostname level
 // injected, the leader and the workers can sit on different nodes of the same domain.
@@ -3251,20 +3299,42 @@ func (s *TASFlavorSnapshot) fillLeaderFeasibleLeaves(
 	if requirements.leader == nil || requirements.leader.podRequirements == nil || !s.leafIsNode() {
 		return nil
 	}
-	if leaves, found := s.cachedLeaderLeaves(requirements); found {
-		state.leaderFeasibleLeaves = leaves
-		return nil
+	leaderLeaves, leaderScores, err := s.findLeaderLeaves(ctx, requirements, nodesEvaluator)
+	if err != nil {
+		return err
+	}
+	state.leaderFeasibleLeaves = sets.New[utiltas.TopologyDomainID]()
+	for i, leaf := range leaderLeaves {
+		state.leaderFeasibleLeaves.Insert(leaf.GetID())
+		s.domainStateOf(&s.leaves[leaf.GetID()].domain).leaderAffinityScore = leaderScores[i]
+	}
+	return nil
+}
+
+// findLeaderLeaves returns the leaves that suit the leader and the leader's affinity
+// score on each, leaving the workers' scores in domain state as they were.
+func (s *TASFlavorSnapshot) findLeaderLeaves(
+	ctx context.Context,
+	requirements *topologyAssignmentPodRequirements,
+	nodesEvaluator simulator.NodeFeasibilityEvaluator,
+) ([]simulator.MatchedCandidate, []int64, error) {
+	key, cacheable := requirements.leaderMatchKey()
+	if cacheable {
+		if entry, found := s.matchingLeavesCache[key]; found {
+			return entry.leaves, entry.affinityScores, nil
+		}
 	}
 	allLeaves := slices.Collect(s.candidates())
-	// FindFeasibleNodes writes affinity scores and device limits into the snapshot's
-	// domain state, and this pass only wants the feasible set, so the workers' are put back.
-	scores := make([]int64, len(allLeaves))
+	// The evaluator writes the leader's scores and device limits into the domain state
+	// holding the workers', and may add to what is there, so the workers' are set aside.
+	workerScores := make([]int64, len(allLeaves))
 	var limits []devicePodLimit
 	if features.Enabled(features.KueueDRADeviceFeasibility) {
 		limits = make([]devicePodLimit, len(allLeaves))
 	}
 	for i, leaf := range allLeaves {
-		scores[i] = leaf.GetAffinityScore()
+		workerScores[i] = leaf.GetAffinityScore()
+		leaf.SetAffinityScore(0)
 		if limits != nil {
 			limits[i] = s.domainStates[leaf.leaf.idx].deviceLimit()
 		}
@@ -3274,41 +3344,20 @@ func (s *TASFlavorSnapshot) fillLeaderFeasibleLeaves(
 		simulator.AsCandidates(slices.Values(allLeaves)),
 		requirements.leader.podRequirements,
 		&leaderStats.NodeExclusionStats)
+	leaderScores := affinityScoresOf(leaderLeaves)
 	for i, leaf := range allLeaves {
-		leaf.SetAffinityScore(scores[i])
+		leaf.SetAffinityScore(workerScores[i])
 		if limits != nil {
 			s.domainStates[leaf.leaf.idx].setDeviceLimit(limits[i])
 		}
 	}
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	state.leaderFeasibleLeaves = sets.New[utiltas.TopologyDomainID]()
-	for _, leaf := range leaderLeaves {
-		state.leaderFeasibleLeaves.Insert(leaf.GetID())
+	if cacheable {
+		s.storeMatchingLeaves(key, leaderLeaves, leaderScores, nil, leaderStats)
 	}
-	if key, ok := requirements.leaderMatchKey(); ok {
-		s.storeMatchingLeaves(key, leaderLeaves, nil, nil, leaderStats)
-	}
-	return nil
-}
-
-// cachedLeaderLeaves returns the leaves an earlier call found for these leader filters,
-// as a fresh set so that a caller cannot write through it into the cache.
-func (s *TASFlavorSnapshot) cachedLeaderLeaves(requirements *topologyAssignmentPodRequirements) (sets.Set[utiltas.TopologyDomainID], bool) {
-	key, ok := requirements.leaderMatchKey()
-	if !ok {
-		return nil, false
-	}
-	entry, found := s.matchingLeavesCache[key]
-	if !found {
-		return nil, false
-	}
-	leaves := sets.New[utiltas.TopologyDomainID]()
-	for _, leaf := range entry.leaves {
-		leaves.Insert(leaf.GetID())
-	}
-	return leaves, true
+	return leaderLeaves, leaderScores, nil
 }
 
 // leaderMatchKey is the workers' key marked as the leader's. The leader is asked about
@@ -3504,6 +3553,7 @@ func (s *TASFlavorSnapshot) fillInCountsHelper(domain *domain, shape sliceShape,
 	minSliceLeaderPenalty := int32(math.MaxInt32)
 	leaderCount := int32(0)
 	affinityScore := int64(0)
+	leaderAffinityScore := int64(0)
 	// tracksTail is false below the slice level, where a domain is too
 	// fine-grained to hold a slice and the slice counts carry no meaning.
 	tracksTail := shape.hasTail() && level < sliceLevelIdx
@@ -3535,6 +3585,7 @@ func (s *TASFlavorSnapshot) fillInCountsHelper(domain *domain, shape sliceShape,
 			minPodLeaderPenalty = min(childPodCount[obligationNone]-childPodCount[obligationLeader], minPodLeaderPenalty)
 			minSliceLeaderPenalty = min(childDomainState.sliceCount[obligationNone]-childDomainState.sliceCount[obligationLeader], minSliceLeaderPenalty)
 			leaderCount = max(childDomainState.leaderCount, leaderCount)
+			leaderAffinityScore = max(childDomainState.leaderAffinityScore, leaderAffinityScore)
 		}
 		if tracksTail {
 			tailPenalties.add(childIdx, childDomainState, leaderEligible)
@@ -3548,6 +3599,7 @@ func (s *TASFlavorSnapshot) fillInCountsHelper(domain *domain, shape sliceShape,
 	domainState.podCount[obligationNone] = childrenCapacity
 	domainState.sliceCount[obligationNone] = sliceCapacity
 	domainState.affinityScore = affinityScore
+	domainState.leaderAffinityScore = leaderAffinityScore
 	childrenSliceCapacity := sliceCapacity
 	if s.virtualHostname && level == s.usageLevelIdx() {
 		domainState.podCount[obligationNone] = min(domainState.podCount[obligationNone], domainState.capacityBound.podCount[obligationNone])
