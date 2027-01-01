@@ -1359,7 +1359,11 @@ func (w *wlReconciler) enqueueComponentWorkloads(ctx context.Context, wl *kueue.
 		member := &componentWorkloads.Items[i]
 		if member.Name != wl.Name {
 			log.V(5).Info("Enqueueing component workload", "componentWorkload", klog.KObj(member))
-			w.clusters.wlUpdateCh <- event.TypedGenericEvent[workloadEvent]{Object: workloadEvent{workload: member}}
+			select {
+			case w.clusters.wlUpdateCh <- event.TypedGenericEvent[workloadEvent]{Object: workloadEvent{workload: member}}:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
 }

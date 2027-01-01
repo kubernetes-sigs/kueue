@@ -553,6 +553,10 @@ func (rc *remoteClient) requeueWorkloadsForCluster(ctx context.Context) *time.Du
 		return &retryAfter
 	}
 	for i := range wls.Items {
+		if ctx.Err() != nil {
+			retryAfter := resyncRetryInterval
+			return &retryAfter
+		}
 		wl := &wls.Items[i]
 		// Under AllAtOnce, also resync a Workload with quota reserved and a Pending check using
 		// this cluster: it is not nominated on the cluster if the cluster was disconnected at nomination.
@@ -572,6 +576,10 @@ func (rc *remoteClient) requeueWorkloadsForCluster(ctx context.Context) *time.Du
 		// Low priority, so that requeueing every workload of the worker does not delay
 		// other workloads. A real event for the workload still raises its priority.
 		rc.queueWorkloadEvent(ctx, client.ObjectKeyFromObject(wl), new(handler.LowPriority))
+	}
+	if ctx.Err() != nil {
+		retryAfter := resyncRetryInterval
+		return &retryAfter
 	}
 	return nil
 }
@@ -1022,6 +1030,9 @@ func (rc *remoteClient) queueEventsForCQ(ctx context.Context, remoteCQ *kueue.Cl
 	}
 
 	for i := range lqList.Items {
+		if ctx.Err() != nil {
+			return
+		}
 		rc.queueEventsForLQ(ctx, &lqList.Items[i])
 	}
 }
@@ -1038,7 +1049,10 @@ func (rc *remoteClient) queueEventsForLQ(ctx context.Context, remoteLQ *kueue.Lo
 		return
 	}
 
-	rc.cqUpdateCh <- event.TypedGenericEvent[kueue.ClusterQueueReference]{Object: localLQ.Spec.ClusterQueue}
+	select {
+	case rc.cqUpdateCh <- event.TypedGenericEvent[kueue.ClusterQueueReference]{Object: localLQ.Spec.ClusterQueue}:
+	case <-ctx.Done():
+	}
 }
 
 func (rc *remoteClient) getFailedConnAttempts() uint {
@@ -1113,7 +1127,11 @@ func (rc *remoteClient) queueWorkloadEvent(ctx context.Context, wlKey types.Name
 		return
 	}
 	if active != nil {
-		rc.wlUpdateCh <- event.TypedGenericEvent[workloadEvent]{Object: workloadEvent{workload: active, priority: priority}}
+		select {
+		case rc.wlUpdateCh <- event.TypedGenericEvent[workloadEvent]{Object: workloadEvent{workload: active, priority: priority}}:
+		case <-ctx.Done():
+			return
+		}
 		if active.Name == wlKey.Name {
 			return
 		}
@@ -1123,7 +1141,10 @@ func (rc *remoteClient) queueWorkloadEvent(ctx context.Context, wlKey types.Name
 	// since reconciling the admitted slice does not advance the replacement.
 	exact := &kueue.Workload{}
 	if err := rc.localClient.Get(ctx, wlKey, exact); err == nil {
-		rc.wlUpdateCh <- event.TypedGenericEvent[workloadEvent]{Object: workloadEvent{workload: exact, priority: priority}}
+		select {
+		case rc.wlUpdateCh <- event.TypedGenericEvent[workloadEvent]{Object: workloadEvent{workload: exact, priority: priority}}:
+		case <-ctx.Done():
+		}
 	} else if !apierrors.IsNotFound(err) {
 		log.Error(err, "Failed to get local Workload", "workload", klog.KRef(wlKey.Namespace, wlKey.Name))
 	}
@@ -1132,7 +1153,10 @@ func (rc *remoteClient) queueWorkloadEvent(ctx context.Context, wlKey types.Name
 func (rc *remoteClient) queueWatchEndedEvent(ctx context.Context) {
 	cluster := &kueue.MultiKueueCluster{}
 	if err := rc.localClient.Get(ctx, types.NamespacedName{Name: rc.clusterName}, cluster); err == nil {
-		rc.watchEndedCh <- event.GenericEvent{Object: cluster}
+		select {
+		case rc.watchEndedCh <- event.GenericEvent{Object: cluster}:
+		case <-ctx.Done():
+		}
 	} else {
 		ctrl.LoggerFrom(ctx).Error(err, "Failed to get MultiKueueCluster to queue a reconcile after the watch ended")
 	}
@@ -1188,7 +1212,7 @@ func (rc *remoteClient) runGC(ctx context.Context) {
 		if err == nil && localWl.DeletionTimestamp.IsZero() {
 			// The local workload exists and isn't being deleted, so the remote workload is still
 			// relevant, unless the local workload no longer uses this cluster.
-			rc.queuePreviousClusterCleanup(wlLog, localWl)
+			rc.queuePreviousClusterCleanup(ctx, wlLog, localWl)
 			continue
 		}
 
@@ -1221,18 +1245,21 @@ func (rc *remoteClient) runGC(ctx context.Context) {
 // The remote objects are not deleted here, because only the workload reconciler knows
 // whether it still reads the cluster, and whether another workload of the job shares the
 // remote controller object.
-func (rc *remoteClient) queuePreviousClusterCleanup(log logr.Logger, localWl *kueue.Workload) {
+func (rc *remoteClient) queuePreviousClusterCleanup(ctx context.Context, log logr.Logger, localWl *kueue.Workload) {
 	if ptr.Deref(localWl.Status.ClusterName, "") == rc.clusterName ||
 		slices.Contains(localWl.Status.NominatedClusterNames, rc.clusterName) {
 		return
 	}
 	log.V(5).Info("Queueing the removal of remote objects the local Workload no longer uses")
 	// Low priority, as this is background work that must not delay other workloads.
-	rc.wlUpdateCh <- event.TypedGenericEvent[workloadEvent]{Object: workloadEvent{
+	select {
+	case rc.wlUpdateCh <- event.TypedGenericEvent[workloadEvent]{Object: workloadEvent{
 		workload:        localWl,
 		priority:        new(handler.LowPriority),
 		previousCluster: rc.clusterName,
-	}}
+	}}:
+	case <-ctx.Done():
+	}
 }
 
 // clustersReconciler implements the reconciler for all MultiKueueClusters.
@@ -1328,23 +1355,26 @@ func (c *clustersReconciler) Start(ctx context.Context) error {
 
 func (c *clustersReconciler) stopAndRemoveCluster(clusterName string) {
 	c.lock.Lock()
-	defer c.lock.Unlock()
-	if rc, found := c.remoteClients[clusterName]; found {
-		rc.StopWatchers()
+	rc, found := c.remoteClients[clusterName]
+	if found {
 		delete(c.remoteClients, clusterName)
+	}
+	c.lock.Unlock()
+
+	if found {
+		rc.StopWatchers()
 	}
 	metrics.ClearMultiKueueClusterMetrics(clusterName)
 }
 
 // disconnectCluster marks the remoteClient for clusterName as disconnected
-// without removing it from the map. This allows the workload reconciler to
-// detect the disconnection and apply the workerLostTimeout delay.
+// before stopping its watchers, without removing it from the map. Marking
+// first lets Workload reconciles that start during StopWatchers see the
+// worker as unavailable immediately and apply the workerLostTimeout delay.
 func (c *clustersReconciler) disconnectCluster(clusterName string) {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-	if rc, found := c.remoteClients[clusterName]; found {
-		rc.StopWatchers()
+	if rc, found := c.controllerFor(clusterName); found {
 		rc.connState.markDisconnected(rc.clock.Now())
+		rc.StopWatchers()
 	}
 }
 
