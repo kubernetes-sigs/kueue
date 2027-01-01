@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,8 +34,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -138,6 +141,50 @@ func TestReconciler(t *testing.T) {
 	noReservation := metav1.Condition{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionFalse,
 		Reason: kueue.WorkloadAdmittedReasonNoReservation, Message: "The workload has no reservation"}
 	topologyUpdateError := errors.New("workload update failed")
+	invalidCreateErr := apierrors.NewInvalid(
+		schema.GroupKind{
+			Group: kueue.Resource("workloads").Group,
+			Kind:  "Workload",
+		},
+		GetWorkloadName("sts-uid", "sts"),
+		field.ErrorList{
+			field.Invalid(
+				field.NewPath("spec", "podSets"),
+				"bad",
+				"invalid podSet",
+			),
+		},
+	)
+	forbiddenCreateErr := apierrors.NewForbidden(
+		kueue.Resource("workloads"),
+		GetWorkloadName("sts-uid", "sts"),
+		errors.New("preferred topology is not supported"),
+	)
+	oversizedCreateErr := apierrors.NewForbidden(
+		kueue.Resource("workloads"),
+		GetWorkloadName("sts-uid", "sts"),
+		errors.New(strings.Repeat("x", 1024)),
+	)
+
+	oversizedMessage := fmt.Sprintf(
+		"Failed to create Workload: %v",
+		oversizedCreateErr,
+	)
+
+	truncatedOversizedMessage :=
+		oversizedMessage[:1024-len(" ...")] + " ..."
+
+	failWorkloadCreation := func(createErr error) interceptor.Funcs {
+		return interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch,
+				obj client.Object, opts ...client.CreateOption) error {
+				if _, isWorkload := obj.(*kueue.Workload); isWorkload {
+					return createErr
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}
+	}
 	cases := map[string]struct {
 		featureGates               map[featuregate.Feature]bool
 		manageJobsWithoutQueueName bool
@@ -527,6 +574,75 @@ func TestReconciler(t *testing.T) {
 						Reason: kueue.WorkloadAdmittedReasonNoReservation, Message: "The workload has no reservation",
 					}).
 					Obj(),
+			},
+		},
+		"should report invalid Workload creation error on StatefulSet": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("queue").
+				Replicas(3).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("queue").
+				Replicas(3).
+				Obj(),
+			interceptors: failWorkloadCreation(invalidCreateErr),
+			wantErr:      invalidCreateErr,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKey{Name: "sts", Namespace: "ns"},
+					EventType: corev1.EventTypeWarning,
+					Reason:    jobframework.ReasonFailedCreateWorkload,
+					Message:   fmt.Sprintf("Failed to create Workload: %v", invalidCreateErr),
+				},
+			},
+		},
+		"should report forbidden Workload creation error on StatefulSet": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("queue").
+				Replicas(3).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("queue").
+				Replicas(3).
+				Obj(),
+			interceptors: failWorkloadCreation(forbiddenCreateErr),
+			wantErr:      forbiddenCreateErr,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKey{Name: "sts", Namespace: "ns"},
+					EventType: corev1.EventTypeWarning,
+					Reason:    jobframework.ReasonFailedCreateWorkload,
+					Message:   fmt.Sprintf("Failed to create Workload: %v", forbiddenCreateErr),
+				},
+			},
+		},
+		"should truncate oversized Workload creation error on StatefulSet": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("queue").
+				Replicas(3).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("queue").
+				Replicas(3).
+				Obj(),
+			interceptors: failWorkloadCreation(oversizedCreateErr),
+			wantErr:      oversizedCreateErr,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKey{Name: "sts", Namespace: "ns"},
+					EventType: corev1.EventTypeWarning,
+					Reason:    jobframework.ReasonFailedCreateWorkload,
+					Message:   truncatedOversizedMessage,
+				},
 			},
 		},
 		"should update WorkloadPriorityClass on an existing Workload": {
