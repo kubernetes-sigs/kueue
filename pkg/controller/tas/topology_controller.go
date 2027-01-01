@@ -40,7 +40,9 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core"
+	"sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
+	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 )
 
 const (
@@ -107,14 +109,17 @@ func (r *topologyReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 
 	if !topology.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(topology, kueue.ResourceInUseFinalizerName) {
-			var flavors []kueue.ResourceFlavorReference
-			for flName, flCache := range r.cache.CloneTASCache() {
-				if flCache.Topology() == kueue.TopologyReference(topology.Name) {
-					flavors = append(flavors, flName)
-				}
+			// Read the referencing flavors from the informer cache rather than
+			// the TAS cache: the TAS cache may not have observed a flavor's
+			// deletion yet when that delete event enqueues this Topology, and
+			// since topologyName is immutable no later flavor event would
+			// re-enqueue it, leaving the finalizer stuck.
+			flavors := &kueue.ResourceFlavorList{}
+			if err := r.client.List(ctx, flavors, client.MatchingFields{indexer.ResourceFlavorTopologyNameKey: topology.Name}); err != nil {
+				return ctrl.Result{}, err
 			}
-			if len(flavors) != 0 {
-				log.V(3).Info("Topology is still in use", "resourceFlavors", flavors)
+			if len(flavors.Items) != 0 {
+				log.V(3).Info("Topology is still in use", "resourceFlavors", utilslices.Map(flavors.Items, func(rf *kueue.ResourceFlavor) string { return rf.Name }))
 				return ctrl.Result{}, nil
 			}
 			controllerutil.RemoveFinalizer(topology, kueue.ResourceInUseFinalizerName)
