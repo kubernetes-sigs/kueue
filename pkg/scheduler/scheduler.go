@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -1285,15 +1284,28 @@ func (s *Scheduler) evictWorkloadAfterFailedTASReplacement(ctx context.Context, 
 	return nil
 }
 
-// simulateOtherPreemptions projects the victims of preemptions already decided this cycle
-// out of the snapshot and returns the single undo.
+// simulateOtherPreemptions excludes already selected victims from the next
+// search and frees only the resources their preemptions would release.
 func simulateOtherPreemptions(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot, preemptedWorkloads preemption.PreemptedWorkloads) func() {
-	targets := slices.Collect(maps.Values(preemptedWorkloads))
-	targetWorkloads := make([]*workload.Info, 0, len(targets))
-	for _, t := range targets {
-		targetWorkloads = append(targetWorkloads, t.WorkloadInfo)
+	evictions := make([]*workload.Info, 0, len(preemptedWorkloads))
+	var partialReverts []func()
+	for _, target := range preemptedWorkloads {
+		if target.PartialPreemption != nil {
+			partialReverts = append(partialReverts, snapshot.SimulatePartialWorkloadPreemption(target.WorkloadInfo, target.PreemptedUsage()))
+			continue
+		}
+		evictions = append(evictions, target.WorkloadInfo)
 	}
-	return snapshot.SimulateRemovals(ctx, log, cq, targetWorkloads)
+	revertEvictions := snapshot.SimulateRemovals(ctx, log, cq, evictions)
+	if len(partialReverts) == 0 {
+		return revertEvictions
+	}
+	return func() {
+		revertEvictions()
+		for _, revert := range slices.Backward(partialReverts) {
+			revert()
+		}
+	}
 }
 
 // admit sets the admitting clusterQueue and flavors into the workload of

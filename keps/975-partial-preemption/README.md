@@ -25,6 +25,7 @@
     - [Shrink and evict passes](#shrink-and-evict-passes)
     - [Target selection](#target-selection)
     - [Issuing preemptions](#issuing-preemptions)
+    - [Overlap recomputation](#overlap-recomputation)
     - [No-fit behavior](#no-fit-behavior)
     - [Example](#example)
   - [Shrinking the PodSet](#shrinking-the-podset)
@@ -531,6 +532,16 @@ PodSets and target counts. Kueue emits a `PartiallyPreempted` event on the victi
 newly sets or lowers the target; a cycle that reuses an unchanged in-flight target does neither.
 Quota is not released here (that is the release phase of the two-phase model).
 
+#### Overlap recomputation
+
+With `RecomputeAssignmentUponPreemptionTargetsOverlap`, an entry whose nominated targets overlap
+with victims that an earlier entry already selected in the same scheduling cycle is recomputed.
+Before the recompute, the scheduler simulates those earlier preemptions in the snapshot: a victim
+evicted whole leaves the snapshot with all of its usage, while a partially preempted victim leaves
+the candidate list and releases only the quota its preemption frees, so the quota of the Pods it
+retains stays charged. A victim selected earlier in the cycle is therefore not shrunk again by a
+later entry, and an entry that still does not fit picks another victim.
+
 #### No-fit behavior
 
 Partial targets are issued only when the resulting target set makes the preemptor fit. The Kueue
@@ -647,23 +658,23 @@ The `PartialPreemption` gate depends on `ElasticJobsViaWorkloadSlices`.
 
 ### Interactions
 
-| Feature | What changes |
-|---|---|
-| `ElasticJobsViaWorkloadSlices` | Required. Partial preemption uses its scheduling gate and scale-up slices. |
-| `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp` | Optional. With the `partial` strategy, a shrunk job grows back as quota frees. |
-| `ReclaimablePods` | Independent: partial preemption releases quota by lowering the admitted count, not by reporting reclaimable Pods. |
-| `PartialAdmission` | Independent: `minCount` bounds admission, `partialPreemption.minRetainedCount` bounds shrinking. |
+| Feature | What changes                                                                                                                                                                                                                                                                                                                                                         |
+|---|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `ElasticJobsViaWorkloadSlices` | Required. Partial preemption uses its scheduling gate and scale-up slices.                                                                                                                                                                                                                                                                                           |
+| `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp` | Optional. With the `partial` strategy, a shrunk job grows back as quota frees.                                                                                                                                                                                                                                                                                       |
+| `ReclaimablePods` | Independent: partial preemption releases quota by lowering the admitted count, not by reporting reclaimable Pods.                                                                                                                                                                                                                                                    |
+| `PartialAdmission` | Independent: `minCount` bounds admission, `partialPreemption.minRetainedCount` bounds shrinking.                                                                                                                                                                                                                                                                     |
 | `WaitForPodsReady` | Partial preemption does not shrink a Workload before it first becomes ready. For count-based readiness, the expected PodSet count is `min(spec.count, admitted.count, partialPreemption.retainedCount)`, omitting the target when unset, so shrinking does not trigger a recovery timeout solely because fewer Pods are retained. See [Integrations](#integrations). |
-| `PrioritizePreemptorWorkloads` | Recommended, so the waiting preemptor is considered before the victim's scale-up slice. |
-| `ConfigurablePreemptions` | In Alpha, victims selected by a `PreemptionConfig` rule are evicted whole. Shrinking them is a Beta criterion. |
-| `RecomputeAssignmentUponPreemptionTargetsOverlap` | May be enabled together with `PartialPreemption` in Alpha, but overlap recomputation may use lower quota usage than the victims will actually retain after partial preemption. Full support for their interaction is deferred to Beta (see [Overlap recomputation](FUTURE_WORK.md#overlap-recomputation)). |
-| Fair Sharing | Supported in Alpha. |
-| `AdmissionFairSharing` | No change: partial preemption keeps the existing candidate order, including the LocalQueue-usage key. |
-| `PriorityBoost` | No change: candidate ordering uses the effective priority. |
-| Preemption limits (KEP-16925, proposed) | A shrink counts as one preemption of the victim. |
-| Topology-Aware Scheduling | In Alpha, a PodSet with a topology assignment is not eligible, so partial preemption never applies to such a PodSet. |
-| MultiKueue | Not supported in Alpha: a worker cluster evicts a Workload with the `kueue.x-k8s.io/multikueue-origin` label whole (see [Eligibility](#eligibility)). Supporting it, including how the manager learns about a release on the worker, is a Beta criterion. |
-| `ElasticJobsViaWorkloadSlicesForProvisioningRequests` | No change for the shrink. The scale-up slice requests only the increment, as for any scale-up. |
+| `PrioritizePreemptorWorkloads` | Recommended, so the waiting preemptor is considered before the victim's scale-up slice.                                                                                                                                                                                                                                                                              |
+| `ConfigurablePreemptions` | In Alpha, victims selected by a `PreemptionConfig` rule are evicted whole. Shrinking them is a Beta criterion.                                                                                                                                                                                                                                                       |
+| `RecomputeAssignmentUponPreemptionTargetsOverlap` | Can be enabled together with `PartialPreemption`: overlap recomputation keeps the quota retained by partially preempted victims charged (see [Overlap recomputation](#overlap-recomputation)).                                                                                                                                                                       |
+| Fair Sharing | Supported in Alpha.                                                                                                                                                                                                                                                                                                                                                  |
+| `AdmissionFairSharing` | No change: partial preemption keeps the existing candidate order, including the LocalQueue-usage key.                                                                                                                                                                                                                                                                |
+| `PriorityBoost` | No change: candidate ordering uses the effective priority.                                                                                                                                                                                                                                                                                                           |
+| Preemption limits (KEP-16925, proposed) | A shrink counts as one preemption of the victim.                                                                                                                                                                                                                                                                                                                     |
+| Topology-Aware Scheduling | In Alpha, a PodSet with a topology assignment is not eligible, so partial preemption never applies to such a PodSet.                                                                                                                                                                                                                                                 |
+| MultiKueue | Not supported in Alpha: a worker cluster evicts a Workload with the `kueue.x-k8s.io/multikueue-origin` label whole (see [Eligibility](#eligibility)). Supporting it, including how the manager learns about a release on the worker, is a Beta criterion.                                                                                                            |
+| `ElasticJobsViaWorkloadSlicesForProvisioningRequests` | No change for the shrink. The scale-up slice requests only the increment, as for any scale-up.                                                                                                                                                                                                                                                                       |
 
 ### Integrations
 
@@ -782,9 +793,6 @@ make this code solid enough prior to committing the changes necessary to impleme
 - Cover JobSet and the other elastic integrations.
 - Support multiple shrinkable PodSets per Workload (see [Multiple PodSets per Workload](FUTURE_WORK.md#multiple-podsets-per-workload)).
 - Review the opt-in annotation as an API field.
-- Support the interaction between `PartialPreemption` and
-  `RecomputeAssignmentUponPreemptionTargetsOverlap`, with defined behavior and guarantees (see
-  [Overlap recomputation](FUTURE_WORK.md#overlap-recomputation)).
 - Define priority-aware coordination between regrowth and preemption to avoid quota oscillation;
   re-evaluate the cost model and candidate ordering, priority-band behavior, the fill-back order,
   spreading reductions across victims, and a timeout for shrinks that do not converge (see
@@ -809,6 +817,8 @@ make this code solid enough prior to committing the changes necessary to impleme
   `retainedCount`); `retainedCount` is no longer cleared after release — completion is detected
   by `count <= retainedCount`.
 - 2026-11-16: Fair Sharing support moved from Beta to Alpha.
+- 2026-12-21: overlap recomputation with `RecomputeAssignmentUponPreemptionTargetsOverlap` keeps
+  the quota retained by partially preempted victims charged.
 
 ## Drawbacks
 

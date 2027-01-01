@@ -248,6 +248,29 @@ func (s *Snapshot) SimulateWorkloadRemoval(replacements []WorkloadReplacement) f
 	}
 }
 
+// SimulatePartialWorkloadPreemption hides a victim already selected this cycle
+// while keeping its retained quota charged. Unlike a full eviction, it cannot
+// release all of the workload's Pods or devices.
+func (s *Snapshot) SimulatePartialWorkloadPreemption(wl *workload.Info, preemptedUsage workload.Usage) func() {
+	key := workload.Key(wl.Obj)
+	cq := s.ClusterQueue(wl.ClusterQueue)
+	current := cq.Workloads[key]
+	if current == nil || current.Obj.UID != wl.Obj.UID {
+		return func() {}
+	}
+	usageAccounted := !cq.released.Has(key)
+	delete(cq.Workloads, key)
+	if usageAccounted {
+		s.removeUsage(cq, preemptedUsage)
+	}
+	return func() {
+		cq.Workloads[key] = current
+		if usageAccounted {
+			s.AddUsage(cq, preemptedUsage)
+		}
+	}
+}
+
 // forgetSimulatedFeasibility drops every cached node-feasibility result. Callers must
 // use it after changing what the scheduling simulator reports.
 func (s *Snapshot) forgetSimulatedFeasibility() {
