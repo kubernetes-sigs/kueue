@@ -153,6 +153,5 @@ func (r *Manager) resizeExistingSlice(
 
 // isPartiallyAdmitted reports whether wl is admitted with fewer Pods than it requests in some pod set.
 func isPartiallyAdmitted(wl *kueue.Workload, counts workload.PodSetsCounts) bool {
-	return workload.IsAdmitted(wl) &&
-		slices.ContainsFunc(wl.Status.Admission.PodSetAssignments, func(psa kueue.PodSetAssignment) bool { return counts[psa.Name] > *psa.Count })
+	return workload.IsAdmitted(wl) && workload.ExtractGrantedPodSetCounts(wl).HasFewerReplicasThan(counts)
 }
