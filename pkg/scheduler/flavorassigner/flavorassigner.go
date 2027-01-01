@@ -1281,9 +1281,10 @@ func FlavorSelector(spec *corev1.PodSpec, allowedKeys sets.Set[string]) nodeaffi
 					expCopy = append(expCopy, e)
 				}
 			}
-			// If a term becomes empty, it means node affinity matches any flavor since those terms are ORed,
-			// and so matching gets reduced to spec.NodeSelector
-			if len(expCopy) == 0 {
+			// If a term becomes empty after filtering, it means node affinity matches any flavor since
+			// those terms are ORed, and so matching gets reduced to spec.NodeSelector.
+			// A term which is empty in the PodSpec is preserved, because it matches no nodes.
+			if len(expCopy) == 0 && (len(t.MatchExpressions) != 0 || len(t.MatchFields) != 0) {
 				termsCopy = nil
 				break
 			}
