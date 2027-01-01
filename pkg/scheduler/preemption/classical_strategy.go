@@ -28,11 +28,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
-type candidateIterator interface {
-	Reset()
-	Next(borrow bool) (candidate *workload.Info, evictReason string)
-}
-
 // classicalPreemptionStrategy implements a heuristic to find a minimal set of Workloads
 // to preempt.
 // The heuristic first removes candidates, in the input order, while their
@@ -85,21 +80,21 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 		attemptPossibleOpts = []preemptionAttemptOpts{{true}, {false}}
 	}
 
+	priorityOrder := features.Enabled(features.PartialPreemption) && features.Enabled(features.PartialPreemptionPriorityOrder)
 	return func(yieldStrategy func(PreemptionStrategy) bool) {
 		for _, opts := range attemptPossibleOpts {
 			allowBorrowing := opts.borrowing
 			candidateIter := func(yieldCandidate func(*Target) bool) {
 				cont := iterateOverCandidates(ctx, preemptionCtx, candidatesGenerator, allowBorrowing, yieldCandidate)
 				if cont && features.Enabled(features.ConfigurablePreemptions) {
-					preemptionCtx.configurableEvaluator.FindCandidates(
-						preemptionCtx.snapshot,
-						preemptionCtx.frsNeedPreemption,
-						func() bool { return workloadQuotaFits(preemptionCtx, allowBorrowing) },
-						yieldCandidate,
-					)
+					configurableCandidates(preemptionCtx, allowBorrowing)(yieldCandidate)
 				}
 			}
-			if !yieldStrategy(newPreemptionStrategy(candidateIter, allowBorrowing, preemptionCtx)) {
+			var strategyOpts []strategyOption
+			if priorityOrder {
+				strategyOpts = append(strategyOpts, withBands(classicalBands(preemptionCtx, candidatesGenerator, allowBorrowing)))
+			}
+			if !yieldStrategy(newPreemptionStrategy(candidateIter, allowBorrowing, preemptionCtx, strategyOpts...)) {
 				return
 			}
 		}
@@ -109,21 +104,69 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 func iterateOverCandidates(
 	ctx context.Context,
 	preemptionCtx *preemptionCtx,
-	iterator candidateIterator,
+	iterator classical.CandidateIterator,
 	allowBorrowing bool,
 	yield func(*Target) bool,
 ) (cont bool) {
 	yield = policy.YieldFromSnapshot(preemptionCtx.snapshot, yield)
 	iterator.Reset()
 	for candidateWl, reason := iterator.Next(allowBorrowing); candidateWl != nil; candidateWl, reason = iterator.Next(allowBorrowing) {
-		candidate := &Target{
-			WorkloadInfo: candidateWl,
-			Reason:       reason,
-			WorkloadCq:   preemptionCtx.snapshot.ClusterQueue(candidateWl.ClusterQueue),
-		}
-		if !yield(candidate) {
+		if !yield(classicalTarget(preemptionCtx, candidateWl, reason)) {
 			return
 		}
 	}
 	return true
+}
+
+// classicalBands returns the bands of the classical candidates, wrapped as
+// targets, and the band of the PreemptionConfig candidates last.
+func classicalBands(preemptionCtx *preemptionCtx, iterator classical.CandidateIterator, allowBorrowing bool) iter.Seq[iter.Seq[*Target]] {
+	return func(yield func(iter.Seq[*Target]) bool) {
+		for band := range iterator.Bands(allowBorrowing) {
+			if !yield(classicalTargets(preemptionCtx, band.Candidates)) {
+				return
+			}
+		}
+		if features.Enabled(features.ConfigurablePreemptions) && preemptionCtx.configurableEvaluator.HasRules() {
+			// Victims selected by PreemptionConfig rules are evicted whole, so
+			// they form a trailing band.
+			yield(configurableCandidates(preemptionCtx, allowBorrowing))
+		}
+	}
+}
+
+// configurableCandidates yields the victims that the PreemptionConfig rules
+// select in the snapshot right now, removing each of them from it. It yields
+// them again at each walk, which is safe: the evaluator only returns candidates
+// still in the snapshot, and charges its limits afresh at each call.
+func configurableCandidates(preemptionCtx *preemptionCtx, allowBorrowing bool) iter.Seq[*Target] {
+	return func(yield func(*Target) bool) {
+		preemptionCtx.configurableEvaluator.FindCandidates(
+			preemptionCtx.snapshot,
+			preemptionCtx.frsNeedPreemption,
+			func() bool { return workloadQuotaFits(preemptionCtx, allowBorrowing) },
+			yield,
+		)
+	}
+}
+
+// classicalTargets maps classical candidates to targets, removing each candidate
+// from the snapshot as it is yielded.
+func classicalTargets(preemptionCtx *preemptionCtx, candidates iter.Seq2[*workload.Info, string]) iter.Seq[*Target] {
+	return func(yield func(*Target) bool) {
+		yield = policy.YieldFromSnapshot(preemptionCtx.snapshot, yield)
+		for candidateWl, reason := range candidates {
+			if !yield(classicalTarget(preemptionCtx, candidateWl, reason)) {
+				return
+			}
+		}
+	}
+}
+
+func classicalTarget(preemptionCtx *preemptionCtx, candidateWl *workload.Info, reason string) *Target {
+	return &Target{
+		WorkloadInfo: candidateWl,
+		Reason:       reason,
+		WorkloadCq:   preemptionCtx.snapshot.ClusterQueue(candidateWl.ClusterQueue),
+	}
 }

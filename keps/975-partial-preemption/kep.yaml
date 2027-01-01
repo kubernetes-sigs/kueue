@@ -50,6 +50,9 @@ feature-gates:
   - name: PartialPreemption
     components:
       - kueue-controller-manager
+  - name: PartialPreemptionPriorityOrder
+    components:
+      - kueue-controller-manager
 disable-supported: true
 
 # The following PRR answers are required at beta release

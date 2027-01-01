@@ -4,6 +4,7 @@
 - [Cost model and candidate ordering](#cost-model-and-candidate-ordering)
   - [Partial-preemption-aware ordering](#partial-preemption-aware-ordering)
   - [A cost function](#a-cost-function)
+- [LocalQueue-usage bands](#localqueue-usage-bands)
 - [Fill-back order](#fill-back-order)
 - [Spreading reductions across victims](#spreading-reductions-across-victims)
 - [Multiple PodSets per Workload](#multiple-podsets-per-workload)
@@ -18,9 +19,9 @@ re-evaluated for Beta, and production feedback may bring one forward to a later 
 
 ## Cost model and candidate ordering
 
-Alpha uses the existing candidate ordering and performs a shrink pass followed by a whole-eviction
-pass. It does not define priority bands or a cost trade-off between shrinking a higher-priority
-victim and evicting a lower-priority one. Those policies may be revisited with user feedback.
+Alpha keeps the existing candidate ordering and splits the candidates into bands by candidate group
+and effective priority (behind the `PartialPreemptionPriorityOrder` gate). It does not define a cost
+trade-off between shrinking a higher-priority victim and evicting a lower-priority one.
 
 ### Partial-preemption-aware ordering
 
@@ -44,15 +45,33 @@ implicitly changing priority semantics.
 
 Priority is not workload importance. A cost function, for example the number of preempted Pods
 weighted by workload importance, could choose between shrinking a higher-priority victim and evicting
-a lower-priority one. Users may also want to decide this themselves. A related policy question is
-whether candidates should be grouped into priority bands and when the scheduler may advance to a
-higher-priority band; Alpha makes no such guarantee.
+a lower-priority one. Users may also want to decide this themselves. A related policy question is how
+broadly to define a band: Alpha only splits by candidate group and effective priority, and a future
+policy could weigh other ordering keys the same way.
 
 A shrunk Workload may later regrow through the existing scale-up path. Alpha does not coordinate
 that regrowth with preemption by priority, so a higher-priority Workload may reclaim quota currently
 used by a lower-priority Workload. The lower-priority Workload may then be shrunk or evicted, and
 repeated regrowth and preemption can cause quota oscillation. Beta should define priority-aware
 coordination so regrowth does not continually undo preemption decisions.
+
+## LocalQueue-usage bands
+
+Alpha splits bands by candidate group and effective priority only. With `AdmissionFairSharing`, the
+candidate order also ranks candidates of one ClusterQueue by the usage of their LocalQueue relative to
+its fair share; Alpha keeps that order inside a band but does not split bands by usage tier, because
+the interplay with band progression is unfair and not yet understood.
+
+Consider a ClusterQueue with two LocalQueues, `lq1` at usage 10 and `lq2` at usage 20, ordered as
+`lq2` first. Splitting by usage tier puts the victims of `lq2` in an earlier band than those of `lq1`,
+and the band walk can drain `lq2` down to 0, including its whole evictions, before it touches `lq1`,
+even though a fair step would only take `lq2` down to 10, level with `lq1`. If the walk stops partway,
+`lq2` may land at 10; on the next round `lq2` and `lq1` are at the same tier, so the merged band
+preempts `lq2` again. A victim that has already given up capacity keeps paying, while `lq1` may stay
+untouched.
+
+This is unresolved. Until the rule is worked out, a band can mix victims of several ClusterQueues and
+LocalQueues, and only the candidate order inside the band is affected by fair sharing.
 
 ## Fill-back order
 
