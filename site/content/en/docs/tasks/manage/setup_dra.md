@@ -503,11 +503,12 @@ Kueue rounds capacity requests according to the device's `RequestPolicy`:
 If the rounded value exceeds `Max` or all valid values, the workload is
 marked inadmissible.
 
-Kueue aligns a fractional `ValidRange` in milli units and charges that amount.
-A request of `200m` is charged `200m`. On Kubernetes 1.36, and when
-`DRAFractionalCapacityRange` is off, kube-scheduler rounds `Min` and `Step` to
-whole units first. The quota Kueue charges can then differ from what the
-device consumes.
+Kueue can align a fractional `ValidRange` in milli units while it matches
+devices. Workload quota still accounts those charges in whole units through
+`AmountFromQuantity`, so a request of `200m` is charged `1` per Pod. Kueue can
+charge more than the devices consume even when `DRAFractionalCapacityRange` is
+on. Charging in the policy's own units is tracked in
+[#21772](https://github.com/kubernetes-sigs/kueue/issues/21772).
 
 ### Troubleshooting capacity-based quota
 
