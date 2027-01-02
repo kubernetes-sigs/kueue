@@ -1,0 +1,127 @@
+name: RedReceipt
+description: Make a bug-fix pull request prove its own claim. The tests it adds or changes must fail without the fix and pass with it.
+author: cxi09l
+branding:
+  icon: check-circle
+  color: blue
+
+# One file in .github/workflows, no inputs needed for most repositories:
+#   - uses: cxi09l/redreceipt@main
+# The stack is detected from the repository and supplies the image and the test command.
+inputs:
+  base:
+    description: Base commit SHA for the comparison. The CLI auto-detects the default branch if omitted.
+    required: false
+    default: ''
+  stack:
+    description: 'auto, node, python, go or rust. Supplies the container image and a default test command. Default: auto.'
+    required: false
+    default: auto
+  test-command:
+    description: 'Command that runs the tests. Placeholders: {tests} (changed test files) and {test-dirs} (their directories). Defaults to testCmd in .redreceipt.json on the base branch, then to the stack preset.'
+    required: false
+    default: ''
+  setup-command:
+    description: 'Command that installs dependencies, run once before the tests in each tree, for example "npm ci" or "pip install -e .".'
+    required: false
+    default: ''
+  image:
+    description: 'Container image the tests run in. Defaults to the stack preset. The image must already contain the toolchain.'
+    required: false
+    default: ''
+  network:
+    description: 'none (default) or bridge. bridge is only for dependency installs that need egress; the container still has no secrets, a read-only root and resource limits.'
+    required: false
+    default: none
+  sandbox:
+    description: 'docker (default) runs the tests in a container. Use none only when the job itself is the boundary, such as a browser or a service the tests need; the workflow must then run on ephemeral runners with no secrets.'
+    required: false
+    default: docker
+  tests:
+    description: Comma-separated globs that identify test files (operator setting, never read from the pull request).
+    required: false
+    default: ''
+  support:
+    description: Comma-separated globs for test fixtures that must travel with the tests.
+    required: false
+    default: ''
+  source:
+    description: Comma-separated globs that identify source files.
+    required: false
+    default: ''
+  claim-file:
+    description: 'File holding the pull request description. Default: the title and body of the pull request that triggered the run.'
+    required: false
+    default: ''
+  timeout-seconds:
+    description: Per-run timeout.
+    required: false
+    default: '900'
+
+outputs:
+  verdict:
+    description: verified, test_does_not_catch, fix_broken, no_test, skipped or inconclusive
+    value: ${{ steps.gate.outputs.verdict }}
+  receipt:
+    description: Path to the Markdown receipt.
+    value: ${{ steps.gate.outputs.receipt }}
+
+runs:
+  using: composite
+  steps:
+    - name: Collect the claim
+      id: claim
+      shell: bash
+      env:
+        CLAIM_INPUT: ${{ inputs.claim-file }}
+      run: |
+        set -euo pipefail
+        if [ -n "$CLAIM_INPUT" ]; then
+          echo "path=$CLAIM_INPUT" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        node "${{ github.action_path }}/pr.mjs" claim "$RUNNER_TEMP/redreceipt-claim.txt"
+        echo "path=$RUNNER_TEMP/redreceipt-claim.txt" >> "$GITHUB_OUTPUT"
+
+    - name: Run the claim gate
+      id: gate
+      shell: bash
+      # No token, no secrets, no write permission reaches this step.
+      env:
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_STACK: ${{ inputs.stack }}
+        INPUT_TEST_COMMAND: ${{ inputs.test-command }}
+        INPUT_SETUP_COMMAND: ${{ inputs.setup-command }}
+        INPUT_IMAGE: ${{ inputs.image }}
+        INPUT_NETWORK: ${{ inputs.network }}
+        INPUT_SANDBOX: ${{ inputs.sandbox }}
+        INPUT_TESTS: ${{ inputs.tests }}
+        INPUT_SUPPORT: ${{ inputs.support }}
+        INPUT_SOURCE: ${{ inputs.source }}
+        INPUT_TIMEOUT: ${{ inputs.timeout-seconds }}
+        CLAIM_PATH: ${{ steps.claim.outputs.path }}
+      run: |
+        set -euo pipefail
+        args=(--repo "$GITHUB_WORKSPACE" --head HEAD --sandbox "$INPUT_SANDBOX" --timeout "$INPUT_TIMEOUT"
+              --json redreceipt.json --receipt redreceipt.md)
+        if [ -n "$INPUT_BASE" ]; then args+=(--base "$INPUT_BASE"); fi
+        if [ -n "$INPUT_STACK" ]; then args+=(--stack "$INPUT_STACK"); fi
+        if [ -n "$INPUT_IMAGE" ]; then args+=(--image "$INPUT_IMAGE"); fi
+        if [ -n "$INPUT_NETWORK" ]; then args+=(--network "$INPUT_NETWORK"); fi
+        if [ -n "$INPUT_TESTS" ]; then args+=(--tests "$INPUT_TESTS"); fi
+        if [ -n "$INPUT_SUPPORT" ]; then args+=(--support "$INPUT_SUPPORT"); fi
+        if [ -n "$INPUT_SOURCE" ]; then args+=(--source "$INPUT_SOURCE"); fi
+        if [ -n "$INPUT_TEST_COMMAND" ]; then args+=(--test-cmd "$INPUT_TEST_COMMAND"); fi
+        if [ -n "$INPUT_SETUP_COMMAND" ]; then args+=(--setup-cmd "$INPUT_SETUP_COMMAND"); fi
+        if [ -n "$CLAIM_PATH" ] && [ -f "$CLAIM_PATH" ]; then args+=(--claim "$CLAIM_PATH"); fi
+        if [ "$INPUT_SANDBOX" = "none" ]; then args+=(--allow-unsandboxed); fi
+        set +e
+        node "${{ github.action_path }}/redreceipt.mjs" "${args[@]}"
+        code=$?
+        set -e
+        verdict=$(node -e "try{console.log(JSON.parse(require('fs').readFileSync('redreceipt.json','utf8')).verdict)}catch(e){console.log('inconclusive')}")
+        echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+        echo "receipt=redreceipt.md" >> "$GITHUB_OUTPUT"
+        { echo "## RedReceipt: $verdict"; echo; cat redreceipt.md 2>/dev/null || true; } >> "$GITHUB_STEP_SUMMARY"
+        cp "$GITHUB_STEP_SUMMARY" redreceipt-summary.md
+        exit $code

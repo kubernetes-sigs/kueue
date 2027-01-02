@@ -1,0 +1,64 @@
+name: RedReceipt shadow
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, ready_for_review]
+    paths:
+      - 'pkg/**/*_test.go'
+
+permissions:
+  contents: read
+
+jobs:
+  redreceipt:
+    if: >-
+      ${{ !github.event.pull_request.draft &&
+      contains(github.event.pull_request.labels.*.name, 'kind/bug') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'kind/bug') }}
+    concurrency:
+      group: redreceipt-shadow-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select and pull the Go image
+        id: go-image
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base=$(git merge-base "$BASE_SHA" HEAD)
+          image=$(git show "${base}:hack/images/golang/Dockerfile" | awk '$1 == "FROM" {print $2; exit}')
+          if [[ -z "$image" ]]; then
+            exit 1
+          fi
+          docker pull --quiet "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - name: Report Go image selection failure
+        if: steps.go-image.outcome == 'failure'
+        shell: bash
+        run: |
+          echo 'RedReceipt: inconclusive — could not select or pull the pinned Go image from hack/images/golang/Dockerfile.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: $/.github/actions/redreceipt
+        if: steps.go-image.outcome == 'success'
+        continue-on-error: true
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          stack: go
+          sandbox: docker
+          image: ${{ steps.go-image.outputs.image }}
+          test-command: >-
+            GOTOOLCHAIN=local GOCACHE=/tmp/go-build
+            go test -mod=vendor -json -count=1 {test-dirs}
+          tests: 'pkg/**/*_test.go'
+          support: 'pkg/util/testing/**,pkg/util/testingjobs/**,**/testdata/**'
+          # Kueue commits its Go dependencies under vendor/.
+          network: none
+          timeout-seconds: '360'
