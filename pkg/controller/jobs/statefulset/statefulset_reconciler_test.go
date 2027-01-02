@@ -519,6 +519,52 @@ func TestReconciler(t *testing.T) {
 				PodSets(*indexedPodSet.Clone().Obj()).
 				Condition(pendingEvaluation).Obj()},
 		},
+		"scale down keeps the replica count of a legacy workload while a pod of a previous StatefulSet in its group has a larger group total count": {
+			featureGates: map[featuregate.Feature]bool{
+				features.DisableStatefulSetWorkloadNameFallback: false,
+			},
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			pods: []corev1.Pod{
+				*testingjobspod.MakePod("pod1", "ns").
+					OwnerReferenceWithUID("sts", gvk, "previous-sts-uid").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("", "sts")).
+					GroupTotalCount("5").
+					PrebuiltWorkloadAnnotation(GetWorkloadName("", "sts")).
+					KueueFinalizer().
+					DeletionTimestamp(now).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*testingjobspod.MakePod("pod1", "ns").
+					OwnerReferenceWithUID("sts", gvk, "previous-sts-uid").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("", "sts")).
+					GroupTotalCount("5").
+					PrebuiltWorkloadAnnotation(GetWorkloadName("", "sts")).
+					KueueFinalizer().
+					DeletionTimestamp(now).
+					Obj(),
+			},
+			workloads: []kueue.Workload{*utiltestingapi.MakeWorkload(GetWorkloadName("", "sts"), "ns").UID("workload-uid").
+				Queue("lq").OwnerReference(gvk, "sts", "sts-uid").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(pendingEvaluation).Obj()},
+			wantWorkloads: []kueue.Workload{*utiltestingapi.MakeWorkload(GetWorkloadName("", "sts"), "ns").UID("workload-uid").
+				Queue("lq").OwnerReference(gvk, "sts", "sts-uid").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(pendingEvaluation).Obj()},
+		},
 		"scale up raises the replica count of a pending workload while a terminating pod has a larger group total count": {
 			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
 			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").

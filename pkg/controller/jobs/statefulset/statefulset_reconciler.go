@@ -384,7 +384,7 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 		if !desiredCounts.EqualTo(currentCounts) {
 			keepCount := false
 			if !shouldClearOnHold && replicas < currentCounts[kueue.DefaultPodSetName] {
-				keepCount, err = r.hasPodWithLargerGroupTotal(ctx, sts, replicas)
+				keepCount, err = r.hasPodWithLargerGroupTotal(ctx, sts, wl.Name, replicas)
 				if err != nil {
 					return 0, err
 				}
@@ -471,10 +471,10 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	return 0, nil
 }
 
-// hasPodWithLargerGroupTotal returns whether a Pod of the StatefulSet has a group
-// total count above the replicas. Terminating Pods count too, because the Pod
+// hasPodWithLargerGroupTotal returns whether a Pod in the group of the Workload has
+// a group total count above the replicas. Terminating Pods count too, because the Pod
 // controller can still compare their group total count with the Workload.
-func (r *Reconciler) hasPodWithLargerGroupTotal(ctx context.Context, sts *appsv1.StatefulSet, replicas int32) (bool, error) {
+func (r *Reconciler) hasPodWithLargerGroupTotal(ctx context.Context, sts *appsv1.StatefulSet, wlName string, replicas int32) (bool, error) {
 	pods := &corev1.PodList{}
 	if err := r.client.List(ctx, pods, client.InNamespace(sts.Namespace), client.MatchingFields{
 		coreindexer.OwnerReferenceIndexKey(gvk): sts.Name,
@@ -483,9 +483,10 @@ func (r *Reconciler) hasPodWithLargerGroupTotal(ctx context.Context, sts *appsv1
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		// The index matches the owner name only, so skip the Pods of a previous
-		// StatefulSet with the same name. They belong to another Workload.
-		if !metav1.IsControlledBy(pod, sts) {
+		// The index matches the owner name only, so it can return the Pods of a previous
+		// StatefulSet with the same name. They matter only if they share the Workload,
+		// which happens with the legacy Workload name.
+		if utilpod.GetPodGroupName(pod) != wlName {
 			continue
 		}
 		total, err := strconv.Atoi(pod.Annotations[podconstants.GroupTotalCountAnnotation])
