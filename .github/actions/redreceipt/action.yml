@@ -53,10 +53,6 @@ inputs:
     description: 'File holding the pull request description. Default: the title and body of the pull request that triggered the run.'
     required: false
     default: ''
-  comment:
-    description: 'Post the receipt as a pull request comment, updated in place on each run. Needs permissions: pull-requests: write.'
-    required: false
-    default: 'false'
   timeout-seconds:
     description: Per-run timeout.
     required: false
@@ -129,12 +125,3 @@ runs:
         { echo "## RedReceipt: $verdict"; echo; cat redreceipt.md 2>/dev/null || true; } >> "$GITHUB_STEP_SUMMARY"
         cp "$GITHUB_STEP_SUMMARY" redreceipt-summary.md
         exit $code
-
-    - name: Comment the receipt on the pull request
-      if: ${{ inputs.comment == 'true' && always() }}
-      shell: bash
-      env:
-        GITHUB_TOKEN: ${{ github.token }}
-        RECEIPT: redreceipt.md
-        VERDICT: ${{ steps.gate.outputs.verdict }}
-      run: node "${{ github.action_path }}/pr.mjs" comment "$RECEIPT"

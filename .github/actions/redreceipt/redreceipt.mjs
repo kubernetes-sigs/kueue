@@ -10,21 +10,27 @@
  * Security: the pull request's code is untrusted. Runs are sandboxed (docker,
  * no network, memory/cpu/pid limits, read-only root, no secrets in the env) and
  * the gate's own config is read from the base commit, never from the pull request.
+ *
+ * Adapted for Kueue from upstream cxi09l/redreceipt v0.2.1 (commit bfc12f8).
+ * Kueue changes:
+ * - Parse `go test -json` streams for Go verdicts and build/test failure output.
+ * - Use a disk-backed `/tmp` volume and explicit container cleanup on timeout for Go runs.
+ * - Report package-level Go verdicts along with base and head failing test lists.
+ * - Remove the unused `init` subcommand and PR comment mode.
  */
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile, readFile, symlink, stat, readdir, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readFile, symlink, stat, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const VERSION = '0.2.1';
+const VERSION = '0.2.1+kueue';
 
 const HELP = `redreceipt ${VERSION} — make a bug-fix pull request prove its own claim
 
   node redreceipt.mjs --test-cmd "npm test -- {tests}" [options]
   node redreceipt.mjs --stack go [options]
-  node redreceipt.mjs init [--stack auto|node|python|go|rust] [--write]
 
 Options
   --repo DIR             Repository to inspect (default: .)
@@ -474,26 +480,28 @@ const VERDICT_TITLE = {
 const GO_VERDICT_TITLE = {
   verified: 'Verified (package-level): at least one test in the affected Go packages fails without the fix and passes with it',
   test_does_not_catch: 'Not verified (package-level): no test in the affected Go packages failed without the fix',
+  fix_broken: 'Not verified (package-level): at least one test in the affected Go packages failed with the fix',
 };
 
-function formatBaseFailures(tests) {
-  if (!tests || !tests.length) return 'none';
+function formatFailures(tests) {
+  if (tests === null || tests === undefined) return 'not available';
+  if (!tests.length) return 'none';
   const shown = tests.slice(0, 10).join(', ');
   return tests.length > 10 ? `${shown} +${tests.length - 10} more` : shown;
 }
 
-function goFailureOutput(run, baseFailedTests) {
+function goFailureOutput(run, failedTests) {
   const stdout = run && run.stdout ? run.stdout : '';
   if (!stdout) return '';
-  const failedSet = new Set(baseFailedTests || []);
+  const failedSet = new Set(Array.isArray(failedTests) ? failedTests : []);
   const failedLines = [];
   const allLines = [];
   for (const line of stdout.split('\n')) {
     let event;
     try { event = JSON.parse(line); } catch { continue; }
-    if (!event || event.Action !== 'output' || typeof event.Output !== 'string') continue;
+    if (!event || (event.Action !== 'output' && event.Action !== 'build-output') || typeof event.Output !== 'string') continue;
     allLines.push(event.Output);
-    if (event.Package && event.Test && failedSet.has(`${event.Package}: ${event.Test}`)) {
+    if (event.Action === 'output' && event.Package && event.Test && failedSet.has(`${event.Package}: ${event.Test}`)) {
       failedLines.push(event.Output);
     }
   }
@@ -520,7 +528,8 @@ export function renderReceipt(result) {
   lines.push(`| Head commit (with the fix) | ${cell(describeRun(result.headRun, 'green expected'))} |`);
   if (result.stack === 'go') {
     lines.push('| Verdict scope | package-level (all tests in affected Go packages) |');
-    lines.push(`| Base failing tests | ${cell(formatBaseFailures(result.baseFailedTests))} |`);
+    lines.push(`| Base failing tests | ${cell(formatFailures(result.baseFailedTests))} |`);
+    lines.push(`| Head failing tests | ${cell(formatFailures(result.headFailedTests))} |`);
   }
   lines.push(`| Tests changed | ${cell(result.tests.length ? result.tests.join(', ') : 'none')} |`);
   lines.push(`| Source changed | ${cell(result.sourceFiles.length ? result.sourceFiles.slice(0, 6).join(', ') + (result.sourceFiles.length > 6 ? ` +${result.sourceFiles.length - 6} more` : '') : 'none')} |`);
@@ -533,9 +542,12 @@ export function renderReceipt(result) {
     for (const flag of result.flags) lines.push(`- \`${flag.code}\` ${flag.message}`);
     lines.push('');
   }
-  for (const [label, run] of [['Base run output (tail)', result.baseRun], ['Head run output (tail)', result.headRun]]) {
+  for (const [label, run, failedTests] of [
+    ['Base run output (tail)', result.baseRun, result.baseFailedTests],
+    ['Head run output (tail)', result.headRun, result.headFailedTests],
+  ]) {
     if (!run) continue;
-    const goOut = result.stack === 'go' ? goFailureOutput(run, result.baseFailedTests) : '';
+    const goOut = result.stack === 'go' ? goFailureOutput(run, failedTests) : '';
     const evidence = sanitize(goOut || run.stderr || run.stdout);
     if (!evidence.length) continue;
     lines.push(`<details><summary>${label}</summary>`);
@@ -697,11 +709,11 @@ function goTestEvidence(run) {
   return evidence.finish(run.exitCode);
 }
 
-export function goBaseFailures(run) {
-  if (!run) return [];
-  const base = goTestEvidence(run);
-  if (!base || !base.outcomes) return [];
-  return [...base.outcomes.entries()]
+export function goFailures(run) {
+  if (!run || run.timedOut) return null;
+  const evidence = goTestEvidence(run);
+  if (!evidence || !evidence.outcomes) return null;
+  return [...evidence.outcomes.entries()]
     .filter(([, action]) => action === 'fail')
     .map(([key]) => {
       const [pkg, test] = JSON.parse(key);
@@ -759,114 +771,6 @@ async function linkDependencies(repoDir, treeDir) {
 }
 
 
-// ---------------------------------------------------------------------------
-// init — write the one workflow file a repository needs
-// ---------------------------------------------------------------------------
-export function renderWorkflow({ stack, comment, testCmd }) {
-  const lines = [];
-  lines.push('# RedReceipt: a bug-fix pull request has to prove its claim.');
-  lines.push('# It runs the tests the pull request adds or changes twice, without and with the fix:');
-  lines.push('# red without the fix, green with it. Docs-only and non-fix changes are skipped.');
-  lines.push('# https://github.com/cxi09l/redreceipt');
-  lines.push('name: RedReceipt');
-  lines.push('');
-  lines.push('on:');
-  lines.push('  pull_request:');
-  lines.push('');
-  lines.push('permissions:');
-  lines.push('  contents: read');
-  if (comment) lines.push('  pull-requests: write');
-  lines.push('');
-  lines.push('concurrency:');
-  lines.push('  group: redreceipt-${{ github.event.pull_request.number }}');
-  lines.push('  cancel-in-progress: true');
-  lines.push('');
-  lines.push('jobs:');
-  lines.push('  redreceipt:');
-  lines.push('    name: RedReceipt');
-  lines.push('    runs-on: ubuntu-latest');
-  lines.push('    steps:');
-  lines.push('      - uses: actions/checkout@v4');
-  lines.push('        with:');
-  lines.push('          fetch-depth: 0');
-  lines.push('      - uses: cxi09l/redreceipt@main');
-  lines.push('        with:');
-  if (stack) {
-    lines.push(`          stack: ${stack}`);
-    if (testCmd) lines.push(`          test-command: '${testCmd}'`);
-  } else {
-    lines.push('          # no stack detected: name the test command yourself');
-    lines.push('          test-command: \'npm test -- {tests}\'');
-  }
-  if (comment) lines.push('          comment: true');
-  lines.push('');
-  return lines.join('\n');
-}
-
-// A Node repository whose package.json has no test script needs the runner named outright.
-async function suggestedTestCommand(repoDir, preset) {
-  if (preset.stack !== 'node') return null;
-  try {
-    const manifest = JSON.parse(await readFile(path.join(repoDir, 'package.json'), 'utf8'));
-    if (manifest.scripts && manifest.scripts.test) return null;
-  } catch { /* no manifest to read */ }
-  return 'node --test {tests}';
-}
-
-function remoteSlug(repoDir) {
-  try {
-    const url = git(repoDir, ['remote', 'get-url', 'origin']).trim();
-    const match = url.match(/github\.com[:/]+([^/]+)\/([^/.]+)/);
-    return match ? `${match[1]}/${match[2]}` : null;
-  } catch { return null; }
-}
-
-async function runInit(argv) {
-  const options = { repo: '.', stack: 'auto', write: false, force: false, comment: false };
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    const next = () => {
-      const value = argv[++i];
-      if (value === undefined) throw new Error(`${arg} needs a value`);
-      return value;
-    };
-    if (arg === '--repo') options.repo = next();
-    else if (arg === '--stack') options.stack = next();
-    else if (arg === '--comment') options.comment = true;
-    else if (arg === '--write') options.write = true;
-    else if (arg === '--force') options.force = true;
-    else if (arg === '--help' || arg === '-h') { console.log(HELP); return; }
-    else throw new Error(`Unknown option for init: ${arg}`);
-  }
-  const repoDir = path.resolve(options.repo);
-  const preset = await resolveStack(options.stack, repoDir);
-  const testCmd = await suggestedTestCommand(repoDir, preset);
-  const workflow = renderWorkflow({ stack: preset.stack, comment: options.comment, testCmd });
-  const target = path.join(repoDir, '.github', 'workflows', 'redreceipt.yml');
-  const slug = remoteSlug(repoDir);
-  if (!options.write) {
-    process.stdout.write(workflow);
-    if (!preset.stack) console.error('# no stack detected: set test-command in the workflow by hand');
-    return;
-  }
-  if (await exists(target) && !options.force) {
-    throw new Error(`${target} already exists; pass --force to replace it`);
-  }
-  await mkdir(path.dirname(target), { recursive: true });
-  await writeFile(target, workflow);
-  console.log(`wrote ${path.relative(process.cwd(), target)}${preset.stack ? ` (stack: ${preset.stack})` : ' (no stack detected: set test-command)'}`);
-  console.log('');
-  console.log('Next:');
-  console.log('  1. commit it and open a bug-fix pull request that adds a test');
-  console.log('  2. the check runs on its own; read the job summary for the receipt');
-  console.log('  3. when you trust it, require the RedReceipt check on the branch');
-  if (slug) {
-    console.log('');
-    console.log('Badge for your README:');
-    console.log(`  [![RedReceipt](https://github.com/${slug}/actions/workflows/redreceipt.yml/badge.svg)](https://github.com/${slug}/actions/workflows/redreceipt.yml)`);
-  }
-}
-
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) { console.log(HELP); process.exit(0); }
@@ -923,7 +827,8 @@ async function main() {
     setup: setupCmd || null,
     baseRun: null,
     headRun: null,
-    baseFailedTests: [],
+    baseFailedTests: null,
+    headFailedTests: null,
     verdict: 'inconclusive',
   };
 
@@ -953,7 +858,8 @@ async function main() {
       result.baseRun = await runCommand({ ...runOptions, cwd: baseTree, cidfile: diskRun ? path.join(scratch, 'base.cid') : undefined });
       result.headRun = await runCommand({ ...runOptions, cwd: headTree, cidfile: diskRun ? path.join(scratch, 'head.cid') : undefined });
       if (preset.stack === 'go') {
-        result.baseFailedTests = goBaseFailures(result.baseRun);
+        result.baseFailedTests = goFailures(result.baseRun);
+        result.headFailedTests = goFailures(result.headRun);
       }
     }
     result.verdict = decide({
@@ -993,12 +899,7 @@ async function main() {
 }
 
 const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (invokedDirectly && process.argv[2] === 'init') {
-  runInit(process.argv.slice(3)).catch((error) => {
-    console.error(`redreceipt init: ${error.message}`);
-    process.exit(2);
-  });
-} else if (invokedDirectly) {
+if (invokedDirectly) {
   main().catch((error) => {
     console.error(`redreceipt: ${error.message}`);
     process.exit(2);

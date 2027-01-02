@@ -37,12 +37,16 @@ jobs:
           base=$(git merge-base "$BASE_SHA" HEAD)
           image=$(git show "${base}:hack/images/golang/Dockerfile" | awk '$1 == "FROM" {print $2; exit}')
           if [[ -z "$image" ]]; then
-            echo 'RedReceipt: inconclusive — could not read pinned Go image from hack/images/golang/Dockerfile.' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           docker pull --quiet "$image"
           echo "image=$image" >> "$GITHUB_OUTPUT"
-      - uses: ./.github/actions/redreceipt
+      - name: Report Go image selection failure
+        if: steps.go-image.outcome == 'failure'
+        shell: bash
+        run: |
+          echo 'RedReceipt: inconclusive — could not select or pull the pinned Go image from hack/images/golang/Dockerfile.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: $/.github/actions/redreceipt
         if: steps.go-image.outcome == 'success'
         continue-on-error: true
         with:
@@ -58,4 +62,3 @@ jobs:
           # Kueue commits its Go dependencies under vendor/.
           network: none
           timeout-seconds: '360'
-          comment: 'false'
