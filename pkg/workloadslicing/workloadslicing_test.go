@@ -1010,6 +1010,7 @@ func TestManagerPlan(t *testing.T) {
 	errTest := errors.New("test error")
 
 	tests := map[string]struct {
+		featureGates            map[featuregate.Feature]bool
 		clnt                    client.Client
 		jobPodSets              []kueue.PodSet
 		jobObject               client.Object
@@ -1020,6 +1021,7 @@ func TestManagerPlan(t *testing.T) {
 		wantCompatible          bool
 		wantPlanErr             error
 		wantCleanupErr          error
+		wantDeletedWorkloads    []string
 		wantFinishedWorkloads   map[string]string
 	}{
 		"FailedListWorkloads": {
@@ -1295,6 +1297,60 @@ func TestManagerPlan(t *testing.T) {
 			jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet("different-key", 1).Request(corev1.ResourceCPU, "1").Obj()},
 			jobObject:    testJobObject,
 			jobObjectGVK: testJobGVK,
+		},
+		"TwoWorkloads_Incompatible_CancelsWithdrawnReplacement": {
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			clnt: testWorkloadClientBuilder().WithObjects(
+				func() *kueue.Workload {
+					wl := utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+						ResourceVersion("1").
+						Creation(fiveMinutesAgo).
+						Annotation(constants.PartialPreemptionAnnotation, "true").
+						PodSets(*utiltestingapi.MakePodSet("workers", 3).Request(corev1.ResourceCPU, "1").Obj()).
+						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(
+							utiltestingapi.MakePodSetAssignment("workers").Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
+						).Obj(), now).
+						AdmittedAt(true, now).
+						Obj()
+					targetCount := int32(1)
+					wl.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: &targetCount}
+					return wl
+				}(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
+					PodSets(*utiltestingapi.MakePodSet("workers", 5).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).
+				Build(),
+			jobPodSets:           []kueue.PodSet{*utiltestingapi.MakePodSet("workers-renamed", 5).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:            testJobObject,
+			jobObjectGVK:         testJobGVK,
+			wantDeletedWorkloads: []string{testJobObject.Name + "-2"},
+		},
+		"TwoWorkloads_Incompatible_FinishesSupersededSlice": {
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).
+				Build(),
+			jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet("different-key", 3).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:    testJobObject,
+			jobObjectGVK: testJobGVK,
+			wantFinishedWorkloads: map[string]string{
+				testJobObject.Name + "-1": kueue.WorkloadFinishedReasonOutOfSync,
+			},
 		},
 		"TwoWorkloads_BothWithReservedQuota": {
 			clnt: testWorkloadClientBuilder().WithObjects(
@@ -1618,6 +1674,7 @@ func TestManagerPlan(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tt.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			planManager := Manager{Client: readOnlyClient{Client: tt.clnt, t: t}, Clock: fakeClock}
 			decision, planErr := planManager.Plan(ctx, tt.jobPodSets, tt.jobObject, tt.jobObjectGVK)
@@ -1644,6 +1701,13 @@ func TestManagerPlan(t *testing.T) {
 			if decision.Compatible != tt.wantCompatible {
 				t.Errorf("Plan() compatible = %v, want %v", decision.Compatible, tt.wantCompatible)
 			}
+			gotToDelete := make([]string, 0, len(decision.ToDelete))
+			for _, wl := range decision.ToDelete {
+				gotToDelete = append(gotToDelete, wl.Name)
+			}
+			if diff := cmp.Diff(tt.wantDeletedWorkloads, gotToDelete, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Plan() toDelete (-want,+got):\n%s", diff)
+			}
 
 			applyManager := Manager{Client: tt.clnt, Clock: fakeClock}
 			cleanupErr := applyManager.ApplyCleanup(ctx, decision)
@@ -1655,10 +1719,17 @@ func TestManagerPlan(t *testing.T) {
 			if err := tt.clnt.List(ctx, &workloads); err != nil {
 				t.Fatalf("Failed to list workloads: %v", err)
 			}
+			remaining := sets.New[string]()
 			gotFinished := make(map[string]string)
 			for _, wl := range workloads.Items {
+				remaining.Insert(wl.Name)
 				if cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadFinished); cond != nil && cond.Status == metav1.ConditionTrue {
 					gotFinished[wl.Name] = cond.Reason
+				}
+			}
+			for _, deletedName := range tt.wantDeletedWorkloads {
+				if remaining.Has(deletedName) {
+					t.Errorf("ApplyCleanup() workload %q should have been deleted", deletedName)
 				}
 			}
 			if diff := cmp.Diff(tt.wantFinishedWorkloads, gotFinished, cmpopts.EquateEmpty()); diff != "" {

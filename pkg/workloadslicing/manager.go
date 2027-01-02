@@ -47,7 +47,8 @@ type Manager struct {
 // performing any API writes.
 type Decision struct {
 	// Compatible is false when the job's PodSet keys do not match the selected
-	// slice, indicating the caller should fall back to the regular matching path.
+	// slice, indicating the caller should fall back to the regular matching path
+	// after applying any planned cleanup.
 	Compatible bool
 	// Selected is the workload slice for the caller to use, or nil when a new
 	// workload slice should be created.
@@ -122,7 +123,11 @@ func (r *Manager) Plan(
 	wlCounts := workload.ExtractPodSetCountsFromWorkload(wl)
 
 	if !jobPodSetsCounts.HasSamePodSetKeys(wlCounts) {
-		return &Decision{Compatible: false}, nil
+		return &Decision{
+			Compatible: false,
+			ToDelete:   toDelete,
+			ToFinish:   toFinish,
+		}, nil
 	}
 	if !jobPodSetsCounts.EqualTo(wlCounts) {
 		selected, updatedCounts := planResizeExistingSlice(ctx, wl, wlCounts, jobPodSetsCounts)

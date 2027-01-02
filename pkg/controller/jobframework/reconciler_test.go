@@ -4443,4 +4443,85 @@ func TestReconcileWorkloadSliceSingleDecision(t *testing.T) {
 			t.Errorf("Workload List calls = %d, want 1", listCalls)
 		}
 	})
+
+	t.Run("incompatible slice applies cleanup before fallback suspension patch fails", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+		features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
+		ctx, _ := utiltesting.ContextWithLog(t)
+
+		errSuspend := errors.New("suspend patch failed")
+		obj := testingjob.MakeJob("job", "ns").UID("job-uid").Queue("q").Suspend(false).
+			Parallelism(5).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").Obj()
+		admitted := utiltestingapi.MakeWorkload("job-1", "ns").
+			ControllerReference(gvk, obj.Name, string(obj.UID)).
+			Queue("q").
+			Creation(now.Add(-time.Minute)).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "job-1").
+			Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+			PodSets(*utiltestingapi.MakePodSet("workers", 3).Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+				utiltestingapi.MakePodSetAssignment("workers").Count(3).Obj(),
+			).Obj(), now.Add(-time.Minute)).
+			AdmittedAt(true, now.Add(-time.Minute)).
+			Obj()
+		retainedCount := int32(1)
+		admitted.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{
+			RetainedCount: &retainedCount,
+		}
+		replacement := utiltestingapi.MakeWorkload("job-2", "ns").
+			ControllerReference(gvk, obj.Name, string(obj.UID)).
+			Queue("q").
+			Creation(now).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "job-1").
+			Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(admitted))).
+			PodSets(*utiltestingapi.MakePodSet("workers", 5).Obj()).
+			Obj()
+
+		cl := utiltesting.NewClientBuilder().
+			WithObjects(utiltesting.MakeNamespace("ns"), obj, admitted, replacement).
+			WithStatusSubresource(&kueue.Workload{}).
+			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, o client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := o.(*batchv1.Job); ok {
+						return errSuspend
+					}
+					return c.Patch(ctx, o, patch, opts...)
+				},
+			}).
+			Build()
+
+		mgj := mocks.NewMockGenericJob(gomock.NewController(t))
+		mgj.EXPECT().Object().Return(obj).AnyTimes()
+		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+		mgj.EXPECT().IsSuspended().Return(false).AnyTimes()
+		mgj.EXPECT().IsActive().Return(true).AnyTimes()
+		mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
+		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return([]kueue.PodSet{
+			*utiltestingapi.MakePodSet("workers-renamed", 5).Obj(),
+		}, nil).AnyTimes()
+		mgj.EXPECT().Suspend().Do(func() {
+			obj.Spec.Suspend = new(true)
+		}).Times(1)
+		mgj.EXPECT().RestorePodSetsInfo(gomock.Any(), gomock.Any()).Return(true).Times(1)
+
+		rec := NewReconciler(cl, &utiltesting.EventRecorder{})
+		_, err := rec.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}, mgj)
+		if !errors.Is(err, errSuspend) {
+			t.Fatalf("ReconcileGenericJob error = %v, want %v", err, errSuspend)
+		}
+
+		gotReplacement := &kueue.Workload{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(replacement), gotReplacement); !apierrors.IsNotFound(err) {
+			t.Errorf("withdrawn replacement slice should be deleted before fallback suspension fails, get error = %v", err)
+		}
+		gotAdmitted := &kueue.Workload{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(admitted), gotAdmitted); err != nil {
+			t.Errorf("admitted slice should remain after failed suspension patch, get error = %v", err)
+		}
+	})
 }

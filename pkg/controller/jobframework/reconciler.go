@@ -1476,12 +1476,13 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
 	if err != nil {
 		return nil, slicePredecessor{}, true, err
 	}
-	if !decision.Compatible {
-		return nil, slicePredecessor{}, false, nil
-	}
 
 	if err := r.workloadSlices.ApplyCleanup(ctx, decision); err != nil {
 		return nil, slicePredecessor{}, true, err
+	}
+
+	if !decision.Compatible {
+		return nil, slicePredecessor{}, false, nil
 	}
 
 	if err := r.syncWorkloadSliceState(ctx, job, decision); err != nil {
