@@ -21,8 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,9 +48,11 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/client-go/util/flowcontrol"
+	"k8s.io/component-base/featuregate"
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
@@ -72,6 +78,7 @@ import (
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
+	utilwait "sigs.k8s.io/kueue/pkg/util/wait"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -1167,6 +1174,260 @@ func TestDisconnectedClientReconnectsWithSameConfig(t *testing.T) {
 	}
 }
 
+// queueCacheTestClient registers cache event handlers at once, except for the type of neverSyncs:
+// that registration waits until its context ends, like a cache that never syncs.
+type queueCacheTestClient struct {
+	client.WithWatch
+	neverSyncs client.Object
+}
+
+func (c *queueCacheTestClient) AddCacheEventHandler(ctx context.Context, obj client.Object, _ toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
+	if c.neverSyncs == nil || reflect.TypeOf(obj) != reflect.TypeOf(c.neverSyncs) {
+		return nil, nil
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
+	errWorkloadWatch := errors.New("workload watch failed")
+	cases := map[string]struct {
+		neverSyncs         client.Object
+		workloadWatchErr   error
+		wantErr            error
+		wantRetryAfter     *time.Duration
+		wantConnected      bool
+		wantFailedAttempts uint
+		wantWatchStopped   bool
+		wantCacheStopped   bool
+	}{
+		"queue caches sync": {
+			wantConnected: true,
+		},
+		"ClusterQueue cache never syncs": {
+			neverSyncs:         &kueue.ClusterQueue{},
+			wantErr:            context.DeadlineExceeded,
+			wantRetryAfter:     new(retryAfter(1)),
+			wantFailedAttempts: 1,
+			wantWatchStopped:   true,
+			wantCacheStopped:   true,
+		},
+		"LocalQueue cache never syncs": {
+			neverSyncs:         &kueue.LocalQueue{},
+			wantErr:            context.DeadlineExceeded,
+			wantRetryAfter:     new(retryAfter(1)),
+			wantFailedAttempts: 1,
+			wantWatchStopped:   true,
+			wantCacheStopped:   true,
+		},
+		"Workload watch fails": {
+			workloadWatchErr:   errWorkloadWatch,
+			wantErr:            errWorkloadWatch,
+			wantRetryAfter:     new(retryAfter(1)),
+			wantFailedAttempts: 1,
+			wantCacheStopped:   true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.DQOMultiKueueCapacityProvider, true)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			defaultEstablishBackoff := establishBackoff
+			establishBackoff = utilwait.NewBackoff(100*time.Millisecond, time.Second, 2, 0)
+			t.Cleanup(func() { establishBackoff = defaultEstablishBackoff })
+
+			rc := newTestClient(ctx, []byte(testKubeconfig("worker1")), nil, nil)
+			workloadWatch := watch.NewFake()
+			var cacheDone <-chan struct{}
+			rc.builderOverride = func(builderCtx context.Context, _ *clientConfig, _ client.Options) (SelectivelyCachingClient, error) {
+				cacheDone = builderCtx.Done()
+				remoteClient := getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+					Watch: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) (watch.Interface, error) {
+						if tc.workloadWatchErr != nil {
+							return nil, tc.workloadWatchErr
+						}
+						return workloadWatch, nil
+					},
+				}).Build()
+				return &queueCacheTestClient{WithWatch: remoteClient, neverSyncs: tc.neverSyncs}, nil
+			}
+			t.Cleanup(rc.StopWatchers)
+
+			type result struct {
+				retryAfter *time.Duration
+				err        error
+			}
+			resultCh := make(chan result, 1)
+			go func() {
+				_, retryAfter, err := rc.updateConfigAndRefreshWatchers(ctx, rc.config)
+				resultCh <- result{retryAfter: retryAfter, err: err}
+			}()
+
+			var got result
+			select {
+			case got = <-resultCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the reconnect did not return")
+			}
+			if diff := cmp.Diff(tc.wantErr, got.err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantRetryAfter, got.retryAfter); diff != "" {
+				t.Errorf("unexpected retry interval (-want/+got):\n%s", diff)
+			}
+			if connected := rc.connState.isConnected(); connected != tc.wantConnected {
+				t.Errorf("connected: want %v, got %v", tc.wantConnected, connected)
+			}
+			if diff := cmp.Diff(tc.wantFailedAttempts, rc.getFailedConnAttempts()); diff != "" {
+				t.Errorf("unexpected failedConnAttempts (-want/+got):\n%s", diff)
+			}
+			if stopped := workloadWatch.IsStopped(); stopped != tc.wantWatchStopped {
+				t.Errorf("Workload watch stopped: want %v, got %v", tc.wantWatchStopped, stopped)
+			}
+			cacheStopped := false
+			select {
+			case <-cacheDone:
+				cacheStopped = true
+			default:
+			}
+			if cacheStopped != tc.wantCacheStopped {
+				t.Errorf("remote cache stopped: want %v, got %v", tc.wantCacheStopped, cacheStopped)
+			}
+		})
+	}
+}
+
+func TestReconnectBoundsStalledDiscovery(t *testing.T) {
+	cases := map[string]struct {
+		featureGates map[featuregate.Feature]bool
+	}{
+		"discovery stalls while the client is built": {
+			featureGates: map[featuregate.Feature]bool{features.DQOMultiKueueCapacityProvider: true},
+		},
+		"discovery stalls while the Workload watch is opened": {},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			defaultEstablishBackoff, defaultDiscoveryTimeout := establishBackoff, remoteDiscoveryTimeout
+			establishBackoff = utilwait.NewBackoff(2*time.Second, 10*time.Second, 2, 0)
+			remoteDiscoveryTimeout = 200 * time.Millisecond
+			t.Cleanup(func() {
+				establishBackoff = defaultEstablishBackoff
+				remoteDiscoveryTimeout = defaultDiscoveryTimeout
+			})
+
+			// The fake worker API server holds every request that arrives while stalled, without
+			// answering it, until the client gives up. After that it serves discovery, empty lists
+			// and watches that stay open.
+			var stalled atomic.Bool
+			stalled.Store(true)
+			release := make(chan struct{})
+			gv := kueue.SchemeGroupVersion.String()
+			kinds := map[string]string{"workloads": "Workload", "localqueues": "LocalQueue", "clusterqueues": "ClusterQueue"}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if stalled.Load() {
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api":
+					fmt.Fprint(w, `{"kind":"APIVersions","versions":["v1"]}`)
+				case "/apis":
+					fmt.Fprintf(w, `{"kind":"APIGroupList","apiVersion":"v1","groups":[{"name":%q,"versions":[{"groupVersion":%q,"version":%q}],"preferredVersion":{"groupVersion":%q,"version":%q}}]}`,
+						kueue.SchemeGroupVersion.Group, gv, kueue.SchemeGroupVersion.Version, gv, kueue.SchemeGroupVersion.Version)
+				case "/apis/" + gv:
+					fmt.Fprintf(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":%q,"resources":[`+
+						`{"name":"workloads","namespaced":true,"kind":"Workload","verbs":["list","watch"]},`+
+						`{"name":"localqueues","namespaced":true,"kind":"LocalQueue","verbs":["list","watch"]},`+
+						`{"name":"clusterqueues","namespaced":false,"kind":"ClusterQueue","verbs":["list","watch"]}]}`, gv)
+				default:
+					kind, found := kinds[path.Base(r.URL.Path)]
+					if !found {
+						http.NotFound(w, r)
+						return
+					}
+					if r.URL.Query().Get("watch") != "true" {
+						fmt.Fprintf(w, `{"kind":%q,"apiVersion":%q,"metadata":{"resourceVersion":"1"},"items":[]}`, kind+"List", gv)
+						return
+					}
+					if r.URL.Query().Get("sendInitialEvents") == "true" {
+						fmt.Fprintf(w, `{"type":"BOOKMARK","object":{"kind":%q,"apiVersion":%q,"metadata":{"resourceVersion":"1","annotations":{%q:"true"}}}}`+"\n",
+							kind, gv, metav1.InitialEventsAnnotationKey)
+					}
+					w.(http.Flusher).Flush()
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+				}
+			}))
+			t.Cleanup(server.Close)
+			t.Cleanup(func() { close(release) })
+
+			rc := newTestClient(ctx, nil, &rest.Config{Host: server.URL}, nil)
+			rc.builderOverride = nil
+			fakeClock := testingclock.NewFakeClock(time.Now())
+			rc.clock = fakeClock
+			t.Cleanup(rc.StopWatchers)
+
+			type result struct {
+				retryAfter *time.Duration
+				err        error
+			}
+			results := make(chan result, 2)
+			recovered := make(chan struct{})
+			go func() {
+				_, retryAfter, err := rc.updateConfigAndRefreshWatchers(ctx, rc.config)
+				results <- result{retryAfter: retryAfter, err: err}
+				<-recovered
+				_, retryAfter, err = rc.updateConfigAndRefreshWatchers(ctx, rc.config)
+				results <- result{retryAfter: retryAfter, err: err}
+			}()
+
+			var first result
+			select {
+			case first = <-results:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the first connection attempt did not return while discovery was stalled")
+			}
+			if diff := cmp.Diff(context.DeadlineExceeded, first.err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error from the first connection attempt (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(new(retryAfter(1)), first.retryAfter); diff != "" {
+				t.Fatalf("unexpected retry interval after the first attempt (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(uint(1), rc.getFailedConnAttempts()); diff != "" {
+				t.Errorf("unexpected failedConnAttempts after the first attempt (-want/+got):\n%s", diff)
+			}
+
+			stalled.Store(false)
+			fakeClock.Step(*first.retryAfter)
+			close(recovered)
+
+			var second result
+			select {
+			case second = <-results:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the second connection attempt did not return after discovery recovered")
+			}
+			if diff := cmp.Diff(nil, second.err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error from the second connection attempt (-want/+got):\n%s", diff)
+			}
+			if !rc.connState.isConnected() {
+				t.Error("the worker is not connected after discovery recovered")
+			}
+		})
+	}
+}
+
 func TestConnectionStateTransitions(t *testing.T) {
 	now := time.Now()
 	fakeClock := testingclock.NewFakeClock(now)
@@ -1351,10 +1612,11 @@ func TestWorkloadWatchRecoveryTracksPendingDisconnect(t *testing.T) {
 			t.Cleanup(rc.StopWatchers)
 			t.Cleanup(func() { releaseReplacementOnce.Do(func() { close(releaseReplacement) }) })
 
-			startWatcher, err := rc.establishWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
+			workloadWatch, err := rc.newWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
 			if err != nil {
 				t.Fatalf("establishing workload watcher: %v", err)
 			}
+			startWatcher := rc.startWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{}, workloadWatch)
 			startWatcher()
 			firstWatcher.Stop()
 
@@ -1424,10 +1686,11 @@ func TestWorkloadWatchEndDisconnectsExecCredentialsWorker(t *testing.T) {
 
 	watchCtx, cancel := context.WithCancel(ctx)
 	rc.setWatchCancel(cancel)
-	startWatcher, err := rc.establishWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
+	workloadWatch, err := rc.newWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
 	if err != nil {
 		t.Fatalf("establishing workload watcher: %v", err)
 	}
+	startWatcher := rc.startWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{}, workloadWatch)
 	startWatcher()
 	firstWatcher.Stop()
 
@@ -1508,10 +1771,11 @@ func TestWatchReplacementRequeuesWorkerWorkloads(t *testing.T) {
 			watchCtx, cancel := context.WithCancel(ctx)
 			rc.setWatchCancel(cancel)
 			t.Cleanup(rc.StopWatchers)
-			startWatcher, err := rc.establishWatcher(watchCtx, tc.kind, tc.watcher)
+			remoteWatch, err := rc.newWatcher(watchCtx, tc.kind, tc.watcher)
 			if err != nil {
 				t.Fatalf("establishing watcher: %v", err)
 			}
+			startWatcher := rc.startWatcher(watchCtx, tc.kind, tc.watcher, remoteWatch)
 			startWatcher()
 			// The fake watch is unbuffered, so this returns once the watcher consumes the first watch.
 			firstWatcher.Action(watch.Bookmark, &kueue.Workload{})
@@ -2840,10 +3104,11 @@ func TestAdapterWatchRetriesReplacementFailureWithoutDisconnectingWorker(t *test
 			}
 		},
 	}
-	startWatcher, err := rc.establishWatcher(watchCtx, "batch/v1, Kind=Job", adapterWatcher)
+	adapterWatch, err := rc.newWatcher(watchCtx, "batch/v1, Kind=Job", adapterWatcher)
 	if err != nil {
 		t.Fatalf("unexpected error establishing adapter watcher: %v", err)
 	}
+	startWatcher := rc.startWatcher(watchCtx, "batch/v1, Kind=Job", adapterWatcher, adapterWatch)
 	startWatcher()
 	firstWatcher.Stop()
 
@@ -2929,10 +3194,11 @@ func TestStopWatchersJoinsParkedWatcher(t *testing.T) {
 	watchCtx, cancel := context.WithCancel(ctx)
 	rc.setWatchCancel(cancel)
 
-	startWatcher, err := rc.establishWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
+	workloadWatch, err := rc.newWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
 	if err != nil {
 		t.Fatalf("unexpected error establishing the watcher: %v", err)
 	}
+	startWatcher := rc.startWatcher(watchCtx, "Workload", &workloadKueueWatcher{}, workloadWatch)
 	startWatcher()
 
 	stopped := make(chan struct{})
@@ -2963,12 +3229,13 @@ func TestStopWatchersStopsRemoteWatch(t *testing.T) {
 	watchCtx, cancel := context.WithCancel(ctx)
 	rc.setWatchCancel(cancel)
 
-	startWatcher, err := rc.establishWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
+	workloadWatch, err := rc.newWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
 	if err != nil {
 		t.Fatalf("unexpected error establishing the watcher: %v", err)
 	}
 	// Cancel before the watcher goroutine starts, so it exits before its first loop check.
 	cancel()
+	startWatcher := rc.startWatcher(watchCtx, "Workload", &workloadKueueWatcher{}, workloadWatch)
 	startWatcher()
 	rc.StopWatchers()
 
@@ -3580,5 +3847,506 @@ func TestReconnectResync(t *testing.T) {
 	if diff := cmp.Diff(wantIncEnqueued, gotIncEnqueued, cmp.AllowUnexported(enqueued{}),
 		cmpopts.SortSlices(func(a, b enqueued) bool { return a.name < b.name })); diff != "" {
 		t.Errorf("unexpected enqueued workloads for Incremental dispatcher (-want/+got):\n%s", diff)
+	}
+}
+
+const backgroundTestTimeout = 5 * time.Second
+
+func TestBackgroundWorkers(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.MultiKueueConnectInBackground, true)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	slow := utiltestingapi.MakeMultiKueueCluster("slow").KubeConfig(kueue.SecretLocationType, "slow").Obj()
+	fast := utiltestingapi.MakeMultiKueueCluster("fast").KubeConfig(kueue.SecretLocationType, "fast").Obj()
+	slowSecret := makeTestSecret("slow", testKubeconfig("slow"))
+	fastSecret := makeTestSecret("fast", testKubeconfig("fast"))
+	var clusterReadUnavailable atomic.Bool
+	local := getClientBuilder(ctx).WithObjects(slow, fast, &slowSecret, &fastSecret).
+		WithStatusSubresource(slow, fast).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*kueue.MultiKueueCluster); ok && clusterReadUnavailable.Load() {
+				return errors.New("cluster temporarily unavailable")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	reconciler := newClustersReconciler(local, TestNamespace)
+	reconciler.rootContext = ctx
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var slowCalls, fastCalls atomic.Int32
+	build := fakeClientBuilder(ctx)
+	reconciler.builderOverride = func(builderCtx context.Context, cfg *clientConfig, opts client.Options) (SelectivelyCachingClient, error) {
+		if string(cfg.Kubeconfig) == string(slowSecret.Data[kueue.MultiKueueConfigSecretKey]) {
+			if slowCalls.Add(1) == 1 {
+				close(entered)
+			}
+			select {
+			case <-release:
+			case <-time.After(backgroundTestTimeout):
+				return nil, errors.New("slow builder timed out waiting for release")
+			case <-builderCtx.Done():
+				return nil, builderCtx.Err()
+			}
+		} else {
+			fastCalls.Add(1)
+		}
+		return build(builderCtx, cfg, opts)
+	}
+	t.Cleanup(func() {
+		for _, rc := range reconciler.remoteClients {
+			rc.StopWatchers()
+		}
+	})
+	wantActive := utiltestingapi.MakeMultiKueueCluster("").Active(metav1.ConditionTrue, "Active", "Connected", 0).Obj().Status
+
+	for _, step := range []struct {
+		name       string
+		fromEvent  bool
+		wantActive bool
+	}{
+		{name: slow.Name},
+		{name: slow.Name},
+		{name: fast.Name},
+		{name: fast.Name, fromEvent: true, wantActive: true},
+		{name: slow.Name, fromEvent: true, wantActive: true},
+		{name: slow.Name, wantActive: true},
+	} {
+		req := reconcile.Request{Name: step.name}
+		if step.fromEvent {
+			if step.name == slow.Name {
+				clusterReadUnavailable.Store(true)
+				close(release)
+			}
+			select {
+			case e := <-reconciler.watchEndedCh:
+				clusterReadUnavailable.Store(false)
+				req.NamespacedName = client.ObjectKeyFromObject(e.Object)
+				if diff := cmp.Diff(utiltestingapi.MakeMultiKueueCluster(step.name).Obj(), e.Object); diff != "" {
+					t.Fatalf("unexpected cluster event (-want/+got):\n%s", diff)
+				}
+			case <-time.After(backgroundTestTimeout):
+				t.Fatalf("timed out waiting for %s's completion event", step.name)
+			}
+		}
+		result, err := reconciler.Reconcile(ctx, req)
+		if err != nil {
+			t.Fatalf("reconcile %s: %v", req.Name, err)
+		}
+		if diff := cmp.Diff(reconcile.Result{}, result); diff != "" {
+			t.Fatalf("unexpected result for %s (-want/+got):\n%s", req.Name, diff)
+		}
+		cluster := &kueue.MultiKueueCluster{}
+		if err := local.Get(ctx, req.NamespacedName, cluster); err != nil {
+			t.Fatal(err)
+		}
+		var wantStatus kueue.MultiKueueClusterStatus
+		if step.wantActive {
+			wantStatus = wantActive
+		}
+		if diff := cmp.Diff(wantStatus, cluster.Status, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime")); diff != "" {
+			t.Fatalf("unexpected status for %s (-want/+got):\n%s", req.Name, diff)
+		}
+		if step.name == slow.Name && !step.wantActive {
+			if !utiltesting.AwaitBranch(entered) {
+				t.Fatal("slow builder did not start")
+			}
+			if diff := cmp.Diff(int32(1), slowCalls.Load()); diff != "" {
+				t.Fatalf("unexpected slow builder calls (-want/+got):\n%s", diff)
+			}
+		}
+	}
+	if diff := cmp.Diff([]int32{1, 1}, []int32{slowCalls.Load(), fastCalls.Load()}); diff != "" {
+		t.Errorf("unexpected builder calls (-want/+got):\n%s", diff)
+	}
+}
+
+func TestBackgroundCompletionShutdown(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.MultiKueueConnectInBackground, true)
+	ctx, cancel := context.WithCancel(t.Context())
+	rc := &remoteClient{clusterName: "worker", watchEndedCh: make(chan event.GenericEvent)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rc.queueConnectionAttemptEndedEvent(ctx)
+	}()
+	cancel()
+	if !utiltesting.AwaitBranch(done) {
+		t.Fatal("completion notification blocked after shutdown")
+	}
+}
+
+func TestBackgroundBackoff(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.MultiKueueConnectInBackground, true)
+	cases := map[string]struct {
+		queueDelay time.Duration
+		wantPause  time.Duration
+	}{
+		"consumed immediately":              {wantPause: 5 * time.Second},
+		"consumed during backoff":           {queueDelay: 2 * time.Second, wantPause: 3 * time.Second},
+		"consumed after the retry deadline": {queueDelay: 6 * time.Second, wantPause: time.Nanosecond},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cluster := utiltestingapi.MakeMultiKueueCluster("worker").KubeConfig(kueue.SecretLocationType, "worker").Generation(1).Obj()
+			secret := makeTestSecret("worker", testKubeconfig("nowatch"))
+			local := getClientBuilder(ctx).WithObjects(cluster, &secret).WithStatusSubresource(cluster).Build()
+			reconciler := newClustersReconciler(local, TestNamespace)
+			reconciler.rootContext = ctx
+			reconciler.builderOverride = fakeClientBuilder(ctx)
+			rc := reconciler.findOrCreateRemoteClient(cluster.Name, defaultOrigin)
+			fc := testingclock.NewFakeClock(time.Now())
+			rc.clock = fc
+			t.Cleanup(rc.StopWatchers)
+
+			req := reconcile.Request{Name: cluster.Name}
+			result, err := reconciler.Reconcile(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(reconcile.Result{}, result); diff != "" {
+				t.Fatalf("unexpected initial result (-want/+got):\n%s", diff)
+			}
+			select {
+			case e := <-reconciler.watchEndedCh:
+				req.NamespacedName = client.ObjectKeyFromObject(e.Object)
+			case <-time.After(backgroundTestTimeout):
+				t.Fatal("failed attempt did not queue a reconcile")
+			}
+			retryDeadline := fc.Now().Add(retryAfter(1))
+			fc.Step(tc.queueDelay)
+			result, err = reconciler.Reconcile(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(reconcile.Result{RequeueAfter: tc.wantPause}, result); diff != "" {
+				t.Errorf("unexpected retry pause (-want/+got):\n%s", diff)
+			}
+			if err := local.Get(ctx, req.NamespacedName, cluster); err != nil {
+				t.Fatal(err)
+			}
+			message := fmt.Sprintf("%s; connection attempts: 1, next connection attempt: %s", errCannotWatch, retryDeadline.UTC().Format(time.RFC3339))
+			wantStatus := utiltestingapi.MakeMultiKueueCluster("worker").Active(metav1.ConditionFalse, "ClientConnectionFailed", message, 1).Obj().Status
+			if diff := cmp.Diff(wantStatus, cluster.Status, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime")); diff != "" {
+				t.Errorf("unexpected status (-want/+got):\n%s", diff)
+			}
+
+			if !fc.Now().Before(retryDeadline) {
+				return
+			}
+			version := cluster.ResourceVersion
+			fc.Step(time.Second)
+			result, err = reconciler.Reconcile(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(reconcile.Result{RequeueAfter: tc.wantPause - time.Second}, result); diff != "" {
+				t.Errorf("unexpected remaining pause (-want/+got):\n%s", diff)
+			}
+			if err := local.Get(ctx, req.NamespacedName, cluster); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(version, cluster.ResourceVersion); diff != "" {
+				t.Errorf("cluster updated during backoff (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestBackgroundCancel(t *testing.T) {
+	cases := map[string]struct {
+		deleteCluster bool
+		deleteSecret  bool
+	}{
+		"config changes":                 {},
+		"cluster is deleted":             {deleteCluster: true},
+		"config can no longer be loaded": {deleteSecret: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.MultiKueueConnectInBackground, true)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cluster := utiltestingapi.MakeMultiKueueCluster("worker").KubeConfig(kueue.SecretLocationType, "worker").Obj()
+			oldConfig := testKubeconfig("old")
+			newConfig := testKubeconfig("new")
+			secret := makeTestSecret("worker", oldConfig)
+			local := getClientBuilder(ctx).WithObjects(cluster, &secret).WithStatusSubresource(cluster).Build()
+			reconciler := newClustersReconciler(local, TestNamespace)
+			reconciler.rootContext = ctx
+			oldEntered, oldCancelled, oldRelease := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			newEntered, newRelease := make(chan struct{}), make(chan struct{})
+			var oldAttempt *connectionAttempt
+			build := fakeClientBuilder(ctx)
+			reconciler.builderOverride = func(builderCtx context.Context, config *clientConfig, opts client.Options) (SelectivelyCachingClient, error) {
+				switch string(config.Kubeconfig) {
+				case oldConfig:
+					close(oldEntered)
+					if !utiltesting.AwaitBranch(builderCtx.Done()) {
+						return nil, errors.New("old attempt was not cancelled")
+					}
+					close(oldCancelled)
+					// Return a working client even after cancellation.
+					if !utiltesting.AwaitBranch(oldRelease) {
+						return nil, errors.New("old builder timed out waiting for release")
+					}
+				case newConfig:
+					select {
+					case <-oldAttempt.done:
+					default:
+						return nil, errors.New("new builder started before the old attempt finished")
+					}
+					close(newEntered)
+					if !utiltesting.AwaitBranch(newRelease) {
+						return nil, errors.New("new builder timed out waiting for release")
+					}
+				default:
+					return nil, errInvalidConfig
+				}
+				return build(builderCtx, config, opts)
+			}
+			req := reconcile.Request{Name: cluster.Name}
+			if _, err := reconciler.Reconcile(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			if !utiltesting.AwaitBranch(oldEntered) {
+				t.Fatal("old attempt did not start")
+			}
+			rc, _ := reconciler.controllerFor(cluster.Name)
+			t.Cleanup(rc.StopWatchers)
+			rc.attemptMu.Lock()
+			oldAttempt = rc.attempt
+			rc.attemptMu.Unlock()
+			if oldAttempt == nil {
+				t.Fatal("old attempt finished before release")
+			}
+			switch {
+			case tc.deleteCluster:
+				if err := local.Delete(ctx, cluster); err != nil {
+					t.Fatal(err)
+				}
+			case tc.deleteSecret:
+				if err := local.Delete(ctx, &secret); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				secret.Data[kueue.MultiKueueConfigSecretKey] = []byte(newConfig)
+				if err := local.Update(ctx, &secret); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result, err := reconciler.Reconcile(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(reconcile.Result{}, result); diff != "" {
+				t.Fatalf("unexpected cancellation result (-want/+got):\n%s", diff)
+			}
+			if !utiltesting.AwaitBranch(oldCancelled) {
+				t.Fatal("old builder did not observe cancellation")
+			}
+			select {
+			case <-oldAttempt.done:
+				t.Fatal("old attempt finished before release")
+			case <-newEntered:
+				t.Fatal("new builder started before the old attempt returned")
+			default:
+			}
+			close(oldRelease)
+			if !utiltesting.AwaitBranch(oldAttempt.done) {
+				t.Fatal("old attempt did not return")
+			}
+			rc.attemptMu.Lock()
+			storedOutcome := rc.outcome != nil
+			rc.attemptMu.Unlock()
+			if storedOutcome {
+				t.Fatal("cancelled attempt published an outcome")
+			}
+			if rc.connState.isConnected() {
+				t.Fatal("cancelled attempt connected the worker")
+			}
+			if diff := cmp.Diff(uint(0), rc.getFailedConnAttempts()); diff != "" {
+				t.Errorf("unexpected failures after cancellation (-want/+got):\n%s", diff)
+			}
+			select {
+			case <-reconciler.watchEndedCh:
+				t.Fatal("cancelled attempt queued a reconcile")
+			default:
+			}
+			if tc.deleteCluster || tc.deleteSecret {
+				if _, found := reconciler.controllerFor(cluster.Name); found == tc.deleteCluster {
+					t.Errorf("unexpected remote client presence: %t", found)
+				}
+				return
+			}
+			if !utiltesting.AwaitBranch(newEntered) {
+				t.Fatal("new attempt did not start")
+			}
+			close(newRelease)
+			select {
+			case e := <-reconciler.watchEndedCh:
+				req.NamespacedName = client.ObjectKeyFromObject(e.Object)
+			case <-time.After(backgroundTestTimeout):
+				t.Fatal("new attempt did not queue a reconcile")
+			}
+			result, err = reconciler.Reconcile(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(reconcile.Result{}, result); diff != "" {
+				t.Errorf("unexpected result after config change (-want/+got):\n%s", diff)
+			}
+			if err := local.Get(ctx, req.NamespacedName, cluster); err != nil {
+				t.Fatal(err)
+			}
+			wantStatus := utiltestingapi.MakeMultiKueueCluster("worker").Active(metav1.ConditionTrue, "Active", "Connected", 0).Obj().Status
+			if diff := cmp.Diff(wantStatus, cluster.Status, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime")); diff != "" {
+				t.Errorf("unexpected status (-want/+got):\n%s", diff)
+			}
+			rc.updateConfigLock.Lock()
+			defer rc.updateConfigLock.Unlock()
+			if diff := cmp.Diff(newConfig, string(rc.config.Kubeconfig)); diff != "" {
+				t.Errorf("unexpected applied config (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestBackgroundExec(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.MultiKueueConnectInBackground, true)
+	features.SetFeatureGateDuringTest(t, features.MultiKueueClusterProfile, true)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cluster := utiltestingapi.MakeMultiKueueCluster("worker").KubeConfig(kueue.SecretLocationType, "worker").Obj()
+	secret := makeTestSecret("worker", testKubeconfig("worker"))
+	profile := makeTestClusterProfile("worker", "test")
+	local := getClientBuilder(ctx).WithObjects(cluster, &secret, &profile).WithStatusSubresource(cluster).Build()
+	reconciler := newClustersReconciler(local, TestNamespace, withClusterProfileCRDPresent(true),
+		withClusterProfileAccessProvider(&testClusterProfileAccessProvider{supportedProviders: map[string]bool{"test": true}}))
+	reconciler.rootContext = ctx
+	entered := make(chan struct{})
+	build := fakeClientBuilder(ctx)
+	reconciler.builderOverride = func(builderCtx context.Context, cfg *clientConfig, opts client.Options) (SelectivelyCachingClient, error) {
+		if cfg.RestConfig == nil {
+			close(entered)
+			if !utiltesting.AwaitBranch(builderCtx.Done()) {
+				return nil, errors.New("old builder did not observe cancellation")
+			}
+			return nil, builderCtx.Err()
+		}
+		return build(builderCtx, cfg, opts)
+	}
+	req := reconcile.Request{Name: cluster.Name}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if !utiltesting.AwaitBranch(entered) {
+		t.Fatal("background attempt did not start")
+	}
+	cluster.Spec.ClusterSource = utiltestingapi.MakeMultiKueueCluster("worker").ClusterProfile(profile.Name).Obj().Spec.ClusterSource
+	if err := local.Update(ctx, cluster); err != nil {
+		t.Fatal(err)
+	}
+	result, err := reconciler.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, _ := reconciler.controllerFor(cluster.Name)
+	t.Cleanup(rc.StopWatchers)
+	if diff := cmp.Diff(reconcile.Result{}, result); diff != "" {
+		t.Errorf("unexpected inline result (-want/+got):\n%s", diff)
+	}
+	if err := local.Get(ctx, req.NamespacedName, cluster); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus := utiltestingapi.MakeMultiKueueCluster("worker").Active(metav1.ConditionTrue, "Active", "Connected", 0).Obj().Status
+	if diff := cmp.Diff(wantStatus, cluster.Status, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime")); diff != "" {
+		t.Errorf("unexpected status after inline reconcile (-want/+got):\n%s", diff)
+	}
+	select {
+	case <-reconciler.watchEndedCh:
+		t.Fatal("inline attempt queued a reconcile")
+	default:
+	}
+}
+
+type gatedQueueCacheClient struct {
+	client.WithWatch
+	syncing, synced chan struct{}
+}
+
+func (c *gatedQueueCacheClient) AddCacheEventHandler(ctx context.Context, obj client.Object, _ toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
+	if _, ok := obj.(*kueue.LocalQueue); ok {
+		close(c.syncing)
+		select {
+		case <-c.synced:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, nil
+}
+
+func TestBackgroundResync(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.MultiKueueConnectInBackground, true)
+	features.SetFeatureGateDuringTest(t, features.DQOMultiKueueCapacityProvider, true)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cluster := utiltestingapi.MakeMultiKueueCluster("worker").KubeConfig(kueue.SecretLocationType, "worker").Obj()
+	secret := makeTestSecret("worker", testKubeconfig("worker"))
+	wl := utiltestingapi.MakeWorkload("admitted", TestNamespace).ClusterName("worker").Obj()
+	var lists atomic.Int32
+	local := getClientBuilder(ctx).WithObjects(cluster, &secret, wl).WithStatusSubresource(cluster).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*kueue.WorkloadList); ok && lists.Add(1) == 1 {
+					return errors.New("workload list temporarily unavailable")
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).Build()
+	reconciler := newClustersReconciler(local, TestNamespace)
+	reconciler.rootContext = ctx
+	remote := &gatedQueueCacheClient{WithWatch: getClientBuilder(ctx).Build(), syncing: make(chan struct{}), synced: make(chan struct{})}
+	reconciler.builderOverride = func(context.Context, *clientConfig, client.Options) (SelectivelyCachingClient, error) {
+		return remote, nil
+	}
+	rc := reconciler.findOrCreateRemoteClient(cluster.Name, defaultOrigin)
+	rc.setClient(NewNeverCachingClient(getClientBuilder(ctx).Build()))
+	t.Cleanup(rc.StopWatchers)
+	req := reconcile.Request{Name: cluster.Name}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if !utiltesting.AwaitBranch(remote.syncing) {
+		t.Fatal("queue cache did not start syncing")
+	}
+	if _, connected := reconciler.ConnectedClient(ctx, cluster.Name); connected {
+		t.Fatal("worker became connected before the LocalQueue cache synced")
+	}
+	close(remote.synced)
+	select {
+	case e := <-reconciler.watchEndedCh:
+		req.NamespacedName = client.ObjectKeyFromObject(e.Object)
+	case <-time.After(backgroundTestTimeout):
+		t.Fatal("reconnect did not queue a reconcile")
+	}
+	for _, delay := range []time.Duration{resyncRetryInterval, 0} {
+		result, err := reconciler.Reconcile(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(reconcile.Result{RequeueAfter: delay}, result); diff != "" {
+			t.Fatalf("unexpected resync result (-want/+got):\n%s", diff)
+		}
+	}
+	select {
+	case e := <-reconciler.wlUpdateCh:
+		if diff := cmp.Diff(client.ObjectKeyFromObject(wl), client.ObjectKeyFromObject(e.Object.workload)); diff != "" {
+			t.Errorf("unexpected resynced workload (-want/+got):\n%s", diff)
+		}
+	case <-time.After(backgroundTestTimeout):
+		t.Fatal("worker workload was not requeued")
+	}
+	if _, connected := reconciler.ConnectedClient(ctx, cluster.Name); !connected {
+		t.Fatal("worker is disconnected after its caches synced")
 	}
 }
