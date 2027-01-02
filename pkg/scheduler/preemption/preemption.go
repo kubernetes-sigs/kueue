@@ -97,6 +97,12 @@ type PreemptionStrategy struct {
 	// candidates is a dynamic iterator over preemption candidates
 	// in order of decreasig preemption appeal.
 	candidates iter.Seq[*Target]
+	// shrinkWalk yields the candidates of a phase of the shrink pass of a partial
+	// plan, in their order. A nil value makes the shrink pass walk candidates.
+	shrinkWalk func(phase classical.Phase) iter.Seq[*Target]
+	// candidateOrder orders two candidates the way the strategy offers them. A
+	// nil value leaves the victims in the order of the walks.
+	candidateOrder func(a, b *workload.Info) int
 	// allowBorrowing determines wheteher borrowing is enabled in the scope of this strategy.
 	allowBorrowing bool
 	// pCtx represents the active preemption context.
@@ -118,6 +124,18 @@ type strategyOption func(*PreemptionStrategy)
 func withVerify(verify func(targets []*Target) (bool, string)) strategyOption {
 	return func(ps *PreemptionStrategy) {
 		ps.verify = verify
+	}
+}
+
+func withShrinkWalk(walk func(phase classical.Phase) iter.Seq[*Target]) strategyOption {
+	return func(ps *PreemptionStrategy) {
+		ps.shrinkWalk = walk
+	}
+}
+
+func withCandidateOrder(order func(a, b *workload.Info) int) strategyOption {
+	return func(ps *PreemptionStrategy) {
+		ps.candidateOrder = order
 	}
 }
 

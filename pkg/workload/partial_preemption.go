@@ -38,6 +38,13 @@ func IsPartialPreemptionJob(wl *kueue.Workload) bool {
 		wl.GetAnnotations()[constants.PartialPreemptionAnnotation] == "true"
 }
 
+// IsPreemptionInProgress reports whether an eviction or a partial preemption
+// of the workload is already in progress: it is being evicted, or it still has
+// the PartiallyPreempted condition.
+func IsPreemptionInProgress(wl *kueue.Workload) bool {
+	return IsEvicted(wl) || apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPartiallyPreempted)
+}
+
 // PartialPreemptionPodSet returns the single PodSet that can be shrunk.
 //
 // In Alpha, two kinds of Workloads are evicted whole:
