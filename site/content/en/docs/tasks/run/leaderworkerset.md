@@ -84,6 +84,11 @@ The unit of scaling is a LWS group. By changing the number of `replicas` in the 
 or delete entire groups of Pods. As a result of scale up the newly created group of Pods is
 suspended by a scheduling gate, until the corresponding Workload is admitted.
 
+LeaderWorkerSet can run more groups than `replicas`, for example during a rolling update with
+`maxSurge > 0`, or for a while after a scale-down. Each extra group needs its own quota until
+LeaderWorkerSet removes it. If this takes too long, see
+[Rolling update or scale-down does not finish](#rolling-update-or-scale-down-does-not-finish).
+
 ### d. Updating the Pod templates
 
 While Kueue manages a LeaderWorkerSet, it rejects changes to the fields of the Pod templates
@@ -236,6 +241,31 @@ Check [MultiKueue](/docs/tasks/run/multikueue/leaderworkerset) for details on ru
 ## Troubleshooting
 
 For general troubleshooting guidance, see the [Kueue troubleshooting guide](/docs/tasks/troubleshooting).
+
+### Rolling update or scale-down does not finish
+
+With `maxSurge > 0`, LeaderWorkerSet can run extra groups (index `replicas` or higher). It keeps
+them, with their quota, until enough of the regular groups are updated and Ready. If a group is
+stuck, the update or scale-down may not finish. Common causes are:
+
+- The group waits for quota. Add quota, or make LeaderWorkerSet remove the extra groups: set
+  `maxSurge: 0` and `maxUnavailable > 0`. If an extra group stays, raise `maxUnavailable`. This can
+  stop Ready groups, and other Workloads in the queue can take the quota first. With `replicas: 1`,
+  it can leave no group Ready.
+- [`waitForPodsReady`](/docs/tasks/manage/setup_wait_for_pods_ready), which is on by default, evicts
+  the group again and again, for example when an extra group uses the node that it needs. Fix what
+  keeps the group from becoming Ready, for example by adding a node. If Kueue
+  [deactivated](/docs/concepts/workload/#active) its Workload (`backoffLimitCount` in the Kueue
+  configuration), also set `spec.active` of that Workload to `true`.
+- The group is below the `partition`, so LeaderWorkerSet does not update it. Lower the `partition`
+  to 0.
+
+To find a group without quota, list the Workloads. Their names contain the name of the
+LeaderWorkerSet and the index of the group. `RESERVED IN` is empty for a Workload without quota:
+
+```shell
+kubectl -n <namespace> get workloads.kueue.x-k8s.io
+```
 
 ### Long LeaderWorkerSet names
 

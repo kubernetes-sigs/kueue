@@ -1195,11 +1195,11 @@ var _ = ginkgo.Describe("LeaderWorkerSet integration", ginkgo.Label("area:single
 			})
 		})
 
-		ginkgo.It("Rolling update with maxSurge creates workloads for surge pods and completes successfully", func() {
+		ginkgo.It("Rolling update with maxSurge and maxUnavailable 0 creates workloads for surge pods and completes successfully", func() {
 			const (
 				lwsReplicas    = 4
 				maxSurge       = 2
-				maxUnavailable = 2
+				maxUnavailable = 0
 			)
 
 			lws := leaderworkersettesting.MakeLeaderWorkerSet("lws-rollout", ns.Name).

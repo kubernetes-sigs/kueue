@@ -59,6 +59,7 @@ import (
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -130,6 +131,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Named(controllerName).
 		Watches(&kueue.Workload{}, &lwsWorkloadHandler{}).
 		Watches(&corev1.Pod{}, &lwsPodHandler{}).
+		Owns(&appsv1.StatefulSet{}, builder.WithPredicates(statefulSetPredicate)).
 		WithOptions(controller.Options{
 			LogConstructor: roletracker.NewLogConstructor(r.roleTracker, "leaderworkerset-reconciler"),
 		})
@@ -145,6 +147,22 @@ func (r *Reconciler) managedRequests(ctx context.Context, obj client.Object) []r
 	return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(obj)}}
 }
 
+// statefulSetPredicate ignores creation and deletion: a reconcile while the leader
+// StatefulSet is being recreated would ungate Pods without quota.
+var statefulSetPredicate = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		sts, ok := e.ObjectNew.(*appsv1.StatefulSet)
+		// Skip a LeaderWorkerSet that this integration does not manage
+		return ok && sts.Spec.Template.Annotations[podconstants.SuspendedByParentAnnotation] == FrameworkName &&
+			sts.Generation != e.ObjectOld.GetGeneration()
+	},
+}
+
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=admissionchecks,verbs=get;list;watch
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets/status,verbs=get;patch;update
 
@@ -169,7 +187,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	// If the LeaderWorkerSet is deleted, there is nothing to do with the workloads.
 	if lws != nil {
-		err = r.reconcileWorkloads(ctx, lws)
+		err = r.reconcileWorkloads(ctx, lws, statefulSets)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -216,7 +234,7 @@ func (r *Reconciler) getPods(ctx context.Context, req reconcile.Request) ([]core
 	return pods.Items, nil
 }
 
-func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet) error {
+func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, statefulSets []appsv1.StatefulSet) error {
 	log := ctrl.LoggerFrom(ctx)
 	log.V(4).Info("Reconcile LeaderWorkerSet Workloads")
 
@@ -227,10 +245,11 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkerse
 		return fmt.Errorf("listing Workloads: %w", err)
 	}
 
-	toCreate, toUpdate, toDelete, err := r.filterWorkloads(lws, wlList.Items)
+	groups, err := r.groupCount(ctx, lws, statefulSets, wlList.Items)
 	if err != nil {
 		return err
 	}
+	toCreate, toUpdate, toDelete := r.filterWorkloads(lws, groups, wlList.Items)
 
 	// The branches hold disjoint sets of Workloads, so one failing is no reason
 	// to abandon the others. A derived context would cancel them, and
@@ -271,39 +290,23 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkerse
 // filterWorkloads compares the desired state of a LeaderWorkerSet with existing workloads,
 // determining which workloads need to be created, updated, or deleted.
 //
-// It accepts a LeaderWorkerSet and a slice of existing Workload objects as input and returns:
+// It accepts a LeaderWorkerSet, the number of groups that need a Workload and a slice of existing Workload objects as input and returns:
 // 1. A slice of workloads to be created (with name and index)
 // 2. A slice of workloads that may require updates
 // 3. A slice of Workload pointers to be deleted
-//
-// During rolling updates with maxSurge, status.Replicas may temporarily exceed spec.Replicas.
-// This function ensures workloads exist for all groups including surge replicas.
-func (r *Reconciler) filterWorkloads(lws *leaderworkersetv1.LeaderWorkerSet, existingWorkloads []kueue.Workload) ([]workloadToCreate, []*kueue.Workload, []*kueue.Workload, error) {
+func (r *Reconciler) filterWorkloads(lws *leaderworkersetv1.LeaderWorkerSet, groups int32, existingWorkloads []kueue.Workload) ([]workloadToCreate, []*kueue.Workload, []*kueue.Workload) {
 	var (
 		toCreate []workloadToCreate
 		toUpdate []*kueue.Workload
 		toDelete = utilslices.ToRefMap(existingWorkloads, func(e *kueue.Workload) string {
 			return e.Name
 		})
-		replicas = ptr.Deref(lws.Spec.Replicas, defaultLeaderWorkerSetReplicas)
 	)
-
-	// During normal scale-down, status.Replicas lags behind spec.Replicas,
-	// which prevents excess workloads from being moved to toDelete on time.
-	if lws.Status.Replicas > replicas {
-		surging, err := isRollingUpdateWithSurge(lws)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if surging {
-			replicas = lws.Status.Replicas
-		}
-	}
 
 	_, isMultiKueueRemote := lws.Labels[kueue.MultiKueueOriginLabel]
 
 	ownerUID := GetOwnerUID(lws)
-	for i := range replicas {
+	for i := range groups {
 		workloadName := GetWorkloadName(ownerUID, lws.Name, fmt.Sprint(i))
 		if wl, ok := toDelete[workloadName]; ok {
 			toUpdate = append(toUpdate, wl)
@@ -313,7 +316,59 @@ func (r *Reconciler) filterWorkloads(lws *leaderworkersetv1.LeaderWorkerSet, exi
 		}
 	}
 
-	return toCreate, toUpdate, slices.Collect(maps.Values(toDelete)), nil
+	return toCreate, toUpdate, slices.Collect(maps.Values(toDelete))
+}
+
+// groupCount returns the number of groups that need a Workload, including surge groups.
+func (r *Reconciler) groupCount(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, statefulSets []appsv1.StatefulSet, workloads []kueue.Workload) (int32, error) {
+	replicas := ptr.Deref(lws.Spec.Replicas, defaultLeaderWorkerSetReplicas)
+
+	multiKueue, err := r.isDispatchedByMultiKueue(ctx, workloads)
+	if err != nil {
+		return 0, err
+	}
+	if multiKueue {
+		// On a MultiKueue manager the Pods stay gated and never become Ready, so the leader
+		// StatefulSet can keep extra groups forever. Count them only during a rolling update,
+		// until status.updatedReplicas reaches spec.replicas.
+		// TODO(#21724): follow the rolling update on the worker cluster instead, and remove
+		// isRollingUpdateWithSurge.
+		if lws.Status.Replicas > replicas {
+			surging, err := isRollingUpdateWithSurge(lws)
+			if err != nil {
+				return 0, err
+			}
+			if surging {
+				return lws.Status.Replicas, nil
+			}
+		}
+		return replicas, nil
+	}
+
+	// The worker StatefulSets have the same label, but leader Pods control them.
+	i := slices.IndexFunc(statefulSets, func(sts appsv1.StatefulSet) bool { return metav1.IsControlledBy(&sts, lws) })
+	if replicas == 0 || i < 0 {
+		return replicas, nil
+	}
+	stsReplicas := ptr.Deref(statefulSets[i].Spec.Replicas, 1)
+	// No webhook validates the replicas of the leader StatefulSet.
+	if err := validateLeaderWorkerSetReplicaCount(stsReplicas); err != nil {
+		return 0, fmt.Errorf("leader StatefulSet %s: %w", klog.KObj(&statefulSets[i]), err)
+	}
+	return max(replicas, stsReplicas), nil
+}
+
+func (r *Reconciler) isDispatchedByMultiKueue(ctx context.Context, workloads []kueue.Workload) (bool, error) {
+	for i := range workloads {
+		skip, err := admissioncheck.ShouldSkipLocalExecution(ctx, r.client, &workloads[i])
+		if err != nil {
+			return false, fmt.Errorf("checking MultiKueue admission check for Workload %s: %w", klog.KObj(&workloads[i]), err)
+		}
+		if skip {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // isRollingUpdateWithSurge reports whether the LeaderWorkerSet is rolling out
@@ -564,7 +619,7 @@ func (r *Reconciler) deleteWorkload(ctx context.Context, wl *kueue.Workload) err
 	log := ctrl.LoggerFrom(ctx).WithValues("workload", klog.KObj(wl))
 
 	deleted, err := workload.Delete(ctx, r.client, wl)
-	if err != nil {
+	if client.IgnoreNotFound(err) != nil {
 		log.Error(err, "Failed to delete Workload")
 		return fmt.Errorf("deleting Workload %s: %w", klog.KObj(wl), err)
 	}

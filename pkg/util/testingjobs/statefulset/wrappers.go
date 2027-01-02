@@ -77,6 +77,10 @@ func MakeStatefulSet(name, ns string) *StatefulSetWrapper {
 	}}
 }
 
+func (ss *StatefulSetWrapper) Clone() *StatefulSetWrapper {
+	return &StatefulSetWrapper{StatefulSet: *ss.DeepCopy()}
+}
+
 // Obj returns the inner StatefulSet.
 func (ss *StatefulSetWrapper) Obj() *appsv1.StatefulSet {
 	return &ss.StatefulSet
@@ -205,6 +209,11 @@ func (ss *StatefulSetWrapper) StatusReplicas(r int32) *StatefulSetWrapper {
 
 func (ss *StatefulSetWrapper) ReadyReplicas(r int32) *StatefulSetWrapper {
 	ss.Status.ReadyReplicas = r
+	return ss
+}
+
+func (ss *StatefulSetWrapper) Generation(generation int64) *StatefulSetWrapper {
+	ss.ObjectMeta.Generation = generation
 	return ss
 }
 
