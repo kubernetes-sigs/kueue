@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -37,13 +38,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	visibility "sigs.k8s.io/kueue/apis/visibility/v1beta2"
 	clientset "sigs.k8s.io/kueue/client-go/clientset/versioned"
 	"sigs.k8s.io/kueue/client-go/clientset/versioned/scheme"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/completion"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/flags"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/listlimit"
-	"sigs.k8s.io/kueue/pkg/controller/constants"
+	"sigs.k8s.io/kueue/pkg/constants"
+	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -274,7 +277,7 @@ func (o *WorkloadOptions) Run(ctx context.Context) error {
 	// lack the label can only be found that way. Each search is a single call
 	// below, so the fallback runs at most once.
 	jobUID := o.forObject.GetUID()
-	jobUIDLabelSelector := joinSelectors(o.LabelSelector, fmt.Sprintf("%s=%s", constants.JobUIDLabel, jobUID))
+	jobUIDLabelSelector := joinSelectors(o.LabelSelector, fmt.Sprintf("%s=%s", controllerconstants.JobUIDLabel, jobUID))
 
 	firstPage, err := o.nextWorkloadPage(ctx, namespace, jobUIDLabelSelector, "")
 	if err != nil {
@@ -502,37 +505,45 @@ func (o *WorkloadOptions) pendingWorkloads(ctx context.Context, list *kueue.Work
 		if len(clusterQueueName) == 0 {
 			continue
 		}
-		pendingWorkloadsSummary, ok := resources.pendingWorkloadsSummaries[clusterQueueName]
-		if !ok {
-			var err error
-			pendingWorkloadsSummary, err = o.ClientSet.VisibilityV1beta2().ClusterQueues().
-				GetPendingWorkloadsSummary(ctx, string(clusterQueueName), metav1.GetOptions{})
-			// Users without ClusterQueue visibility access still get the list, just with empty positions.
-			if err != nil {
-				if apierrors.IsForbidden(err) {
-					if !resources.warnedForbiddenVisibility {
-						fmt.Fprintln(o.ErrOut, "Warning: no access to clusterqueues/pendingworkloads; POSITION IN QUEUE is empty")
-						resources.warnedForbiddenVisibility = true
-					}
-				} else if !apierrors.IsNotFound(err) {
-					return err
-				}
-				pendingWorkloadsSummary = nil
-			}
-			resources.pendingWorkloadsSummaries[clusterQueueName] = pendingWorkloadsSummary
-		}
-		if pendingWorkloadsSummary == nil {
+		if _, ok := resources.pendingQueues[clusterQueueName]; ok || !workload.IsActive(&wl) {
 			continue
 		}
-		for i := range pendingWorkloadsSummary.Items {
-			pendingWorkload := &pendingWorkloadsSummary.Items[i]
-			if pendingWorkload.Name == wl.Name && pendingWorkload.Namespace == wl.Namespace {
-				resources.pendingWorkloads[workload.Key(&wl)] = pendingWorkload
+		summary, err := o.pendingSummary(ctx, string(clusterQueueName))
+		// Users without ClusterQueue visibility access still get the list, just with empty positions.
+		if err != nil {
+			if apierrors.IsForbidden(err) {
+				if !resources.warnedForbiddenVisibility {
+					fmt.Fprintln(o.ErrOut, "Warning: no access to clusterqueues/pendingworkloads; POSITION IN QUEUE is empty")
+					resources.warnedForbiddenVisibility = true
+				}
+			} else if !apierrors.IsNotFound(err) {
+				return err
 			}
+			resources.pendingQueues[clusterQueueName] = nil
+			continue
 		}
+		positions := make(map[pendingKey]int32, len(summary.Items))
+		for i := range summary.Items {
+			item := &summary.Items[i]
+			positions[pendingKey{workload.NewReference(item.Namespace, item.Name), item.LocalQueueName}] = item.PositionInLocalQueue
+		}
+		resources.pendingQueues[clusterQueueName] = positions
 	}
-
 	return nil
+}
+
+func (o *WorkloadOptions) pendingSummary(ctx context.Context, name string) (*visibility.PendingWorkloadsSummary, error) {
+	cl := o.ClientSet.VisibilityV1beta2()
+	summary, err := cl.ClusterQueues().GetPendingWorkloadsSummary(ctx, name, metav1.GetOptions{})
+	if err != nil || len(summary.Items) != constants.DefaultPendingWorkloadsLimit {
+		return summary, err
+	}
+	// Fetch a single larger snapshot to avoid mixing positions as the queue changes.
+	// The generated getter accepts metav1.GetOptions, which has no limit.
+	full := &visibility.PendingWorkloadsSummary{}
+	err = cl.RESTClient().Get().Resource("clusterqueues").Name(name).SubResource("pendingworkloads").
+		Param("limit", strconv.Itoa(constants.MaxPendingWorkloadsLimit)).Do(ctx).Into(full)
+	return full, err
 }
 
 func (o *WorkloadOptions) apiResources(list *kueue.WorkloadList, resources *listWorkloadResources) error {

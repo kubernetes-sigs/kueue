@@ -32,17 +32,20 @@ import (
 	"k8s.io/utils/clock"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	visibility "sigs.k8s.io/kueue/apis/visibility/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 const crdTypeMaxLength = 40
 
+type pendingKey struct {
+	reference  workload.Reference
+	localQueue kueue.LocalQueueName
+}
+
 type listWorkloadResources struct {
-	localQueues               map[string]*kueue.LocalQueue
-	pendingWorkloads          map[workload.Reference]*visibility.PendingWorkload
-	pendingWorkloadsSummaries map[kueue.ClusterQueueReference]*visibility.PendingWorkloadsSummary
-	apiResourceLists          map[string]*metav1.APIResourceList
+	localQueues      map[string]*kueue.LocalQueue
+	pendingQueues    map[kueue.ClusterQueueReference]map[pendingKey]int32
+	apiResourceLists map[string]*metav1.APIResourceList
 	// warnedForbiddenVisibility is listing-scoped so a Forbidden warning is
 	// printed only once across pages.
 	warnedForbiddenVisibility bool
@@ -50,10 +53,9 @@ type listWorkloadResources struct {
 
 func newListWorkloadResources() *listWorkloadResources {
 	return &listWorkloadResources{
-		localQueues:               make(map[string]*kueue.LocalQueue),
-		pendingWorkloads:          make(map[workload.Reference]*visibility.PendingWorkload),
-		pendingWorkloadsSummaries: make(map[kueue.ClusterQueueReference]*visibility.PendingWorkloadsSummary),
-		apiResourceLists:          make(map[string]*metav1.APIResourceList),
+		localQueues:      make(map[string]*kueue.LocalQueue),
+		pendingQueues:    make(map[kueue.ClusterQueueReference]map[pendingKey]int32),
+		apiResourceLists: make(map[string]*metav1.APIResourceList),
 	}
 }
 
@@ -134,11 +136,13 @@ func (p *listWorkloadPrinter) printWorkload(wl *kueue.Workload) metav1.TableRow 
 		Object: runtime.RawExtension{Object: wl},
 	}
 
-	clusterQueueName := string(clusterQueueNameForWorkload(wl, p.resources.localQueues))
+	clusterQueueName := clusterQueueNameForWorkload(wl, p.resources.localQueues)
 
 	var positionInQueue string
-	if pendingWorkload, ok := p.resources.pendingWorkloads[workload.Key(wl)]; ok {
-		positionInQueue = fmt.Sprintf("%d", pendingWorkload.PositionInLocalQueue)
+	if workloadPending(wl) {
+		if pos, ok := p.resources.pendingQueues[clusterQueueName][pendingKey{workload.Key(wl), wl.Spec.QueueName}]; ok {
+			positionInQueue = fmt.Sprintf("%d", pos)
+		}
 	}
 
 	var execTime string
@@ -159,7 +163,7 @@ func (p *listWorkloadPrinter) printWorkload(wl *kueue.Workload) metav1.TableRow 
 		strings.Join(p.crdTypes(wl), ", "),
 		strings.Join(p.crdNames(wl), ", "),
 		wl.Spec.QueueName,
-		clusterQueueName,
+		string(clusterQueueName),
 		strings.ToUpper(workload.Status(wl)),
 		positionInQueue,
 		execTime,

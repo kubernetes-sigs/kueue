@@ -17,11 +17,14 @@ limitations under the License.
 package list
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -41,14 +44,17 @@ import (
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/cli-runtime/pkg/resource"
 	fakediscovery "k8s.io/client-go/discovery/fake"
+	"k8s.io/client-go/rest"
 	restfake "k8s.io/client-go/rest/fake"
 	kubetesting "k8s.io/client-go/testing"
 	testingclock "k8s.io/utils/clock/testing"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	visibility "sigs.k8s.io/kueue/apis/visibility/v1beta2"
+	"sigs.k8s.io/kueue/client-go/clientset/versioned"
 	"sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
 	cmdtesting "sigs.k8s.io/kueue/cmd/kueuectl/app/testing"
+	queueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
@@ -65,7 +71,7 @@ func TestWorkloadCmd(t *testing.T) {
 	testCases := map[string]struct {
 		ns               string
 		apiResourceLists []*metav1.APIResourceList
-		pendingWorkloads []visibility.PendingWorkload
+		pendingWorkloads map[string][]visibility.PendingWorkload
 		// pendingSummaryErr, if set, is returned for get clusterqueues (pendingworkloads summary).
 		pendingSummaryErr func(name string) error
 		objs              []runtime.Object
@@ -989,23 +995,12 @@ wl1    job.batch.volcano.sh   job-test   lq1          cq1            PENDING    
 `,
 		},
 		"should print workload list with position in queue": {
-			pendingWorkloads: []visibility.PendingWorkload{
-				{
-					Name:                   "wl1",
-					Namespace:              metav1.NamespaceDefault,
-					Priority:               10,
-					LocalQueueName:         "lq1",
-					PositionInClusterQueue: 11,
-					PositionInLocalQueue:   12,
+			pendingWorkloads: map[string][]visibility.PendingWorkload{
+				"cq1": {
+					{Name: "wl1", Namespace: metav1.NamespaceDefault, LocalQueueName: "lq1", PositionInLocalQueue: 12},
+					{Name: "wl2", Namespace: metav1.NamespaceDefault, LocalQueueName: "lq1", PositionInLocalQueue: 7},
 				},
-				{
-					Name:                   "wl2",
-					Namespace:              metav1.NamespaceDefault,
-					Priority:               20,
-					LocalQueueName:         "lq2",
-					PositionInClusterQueue: 21,
-					PositionInLocalQueue:   22,
-				},
+				"cq2": {{Name: "wl2", Namespace: metav1.NamespaceDefault, LocalQueueName: "lq2", PositionInLocalQueue: 22}},
 			},
 			objs: []runtime.Object{
 				utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
@@ -1026,6 +1021,21 @@ wl1    job.batch.volcano.sh   job-test   lq1          cq1            PENDING    
 			wantOut: `NAME   JOB TYPE   JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
 wl1               j1         lq1          cq1            PENDING   12                              60m
 wl2               j2         lq2          cq2            PENDING   22                              120m
+`,
+		},
+		"should leave position empty when the pending entry is from another LocalQueue": {
+			pendingWorkloads: map[string][]visibility.PendingWorkload{
+				"cq1": {{Name: "wl1", Namespace: metav1.NamespaceDefault, LocalQueueName: "lq1", PositionInLocalQueue: 7}},
+			},
+			objs: []runtime.Object{
+				utiltestingapi.MakeLocalQueue("lq2", metav1.NamespaceDefault).ClusterQueue("cq1").Obj(),
+				utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
+					Queue("lq2").
+					Creation(testStartTime.Add(-1 * time.Hour).Truncate(time.Second)).
+					Obj(),
+			},
+			wantOut: `NAME   JOB TYPE   JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
+wl1                          lq2          cq1            PENDING                                   60m
 `,
 		},
 		"should print workload list when ClusterQueue pendingworkloads is Forbidden": {
@@ -1114,10 +1124,10 @@ wl2               j2         lq2          cq2            PENDING                
 					}},
 				},
 			},
-			pendingWorkloads: []visibility.PendingWorkload{
+			pendingWorkloads: map[string][]visibility.PendingWorkload{"cq1": {
 				{Name: "wl1", Namespace: metav1.NamespaceDefault, LocalQueueName: "lq1", PositionInLocalQueue: 1},
 				{Name: "wl2", Namespace: metav1.NamespaceDefault, LocalQueueName: "lq1", PositionInLocalQueue: 2},
-			},
+			}},
 			objs: []runtime.Object{
 				utiltestingapi.MakeLocalQueue("lq1", metav1.NamespaceDefault).ClusterQueue("cq1").Obj(),
 			},
@@ -1741,7 +1751,7 @@ wl1                          lq1          cq1            PENDING                
 				if tc.pendingSummaryErr != nil {
 					return true, nil, tc.pendingSummaryErr(name)
 				}
-				obj := &visibility.PendingWorkloadsSummary{Items: tc.pendingWorkloads}
+				obj := &visibility.PendingWorkloadsSummary{Items: tc.pendingWorkloads[name]}
 				return true, obj, err
 			})
 			clientset.Discovery().(*fakediscovery.FakeDiscovery).Resources = tc.apiResourceLists
@@ -1793,5 +1803,46 @@ wl1                          lq1          cq1            PENDING                
 				}
 			}
 		})
+	}
+}
+
+func TestPendingWorkloadPositionsBeyondDefaultLimit(t *testing.T) {
+	const limit = queueconstants.DefaultPendingWorkloadsLimit
+	items := make([]visibility.PendingWorkload, limit+1)
+	for i := range items {
+		items[i] = visibility.PendingWorkload{Name: fmt.Sprintf("wl-%d", i), Namespace: "ns", LocalQueueName: "q", PositionInLocalQueue: int32(i)}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := slices.Clone(items[:limit])
+		switch raw := r.URL.Query().Get("limit"); raw {
+		case "":
+			page[limit-1].PositionInLocalQueue = 42
+		case strconv.Itoa(queueconstants.MaxPendingWorkloadsLimit):
+			page = items
+		default:
+			t.Errorf("unexpected limit %q", raw)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(visibility.PendingWorkloadsSummary{Items: page}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	opts := WorkloadOptions{ClientSet: versioned.NewForConfigOrDie(&rest.Config{Host: server.URL})}
+	printer := newWorkloadTablePrinter()
+	printer.resources.localQueues["ns/q"] = utiltestingapi.MakeLocalQueue("q", "ns").ClusterQueue("cq").Obj()
+	list := &kueue.WorkloadList{}
+	for _, item := range items[limit-1:] {
+		list.Items = append(list.Items, *utiltestingapi.MakeWorkload(item.Name, item.Namespace).Queue("q").Obj())
+	}
+	if err := opts.pendingWorkloads(t.Context(), list, printer.resources); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, row := range printer.printWorkloadList(list) {
+		got = append(got, row.Cells[6].(string))
+	}
+	if diff := cmp.Diff([]string{"999", "1000"}, got); diff != "" {
+		t.Errorf("positions (-want +got):\n%s", diff)
 	}
 }
