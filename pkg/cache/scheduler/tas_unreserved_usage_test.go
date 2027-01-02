@@ -457,7 +457,7 @@ func TestTASResidualPodAccountingSnapshot(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, log := utiltesting.ContextWithLog(t)
-			cache := New(utiltesting.NewFakeClient())
+			cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(newTestSimulatorFactory(ctx, t)))
 			cache.AddOrUpdateTopology(log, utiltestingapi.MakeDefaultOneLevelTopology("topology"))
 			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("flavor").TopologyName("topology").Obj())
 			// No node carries this label, so releasing the Pods on node-a changes nothing here.
@@ -469,13 +469,17 @@ func TestTASResidualPodAccountingSnapshot(t *testing.T) {
 				*utiltestingapi.MakeFlavorQuotas("other-flavor").Resource(corev1.ResourceCPU, "4").Obj()).Obj()); err != nil {
 				t.Fatalf("adding ClusterQueue: %v", err)
 			}
-			pod := testingpod.MakePod("bound", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").
+			pod := testingpod.MakePod("bound", "ns").UID("bound-uid").NodeName("node-a").Request(corev1.ResourceCPU, "2").
 				Annotation(kueue.WorkloadAnnotation, "released").Obj()
 			pod.DeletionTimestamp = new(metav1.Now())
 			// Seed data before changing the gate so the disabled path must also
 			// ignore stale physical usage rather than merely stop observations.
+			background := testingpod.MakePod("background", "ns").UID("background-uid").NodeName("node-a").Request(corev1.ResourceCPU, "1").Obj()
+			// Track the bound Pods for the simulator, as the Pod usage controller does.
+			cache.TrackPod(ctx, pod)
+			cache.TrackPod(ctx, background)
 			cache.TASCache().UpdateTASPodUsage(pod, log)
-			cache.TASCache().UpdateNonTASUsage(testingpod.MakePod("background", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "1").Obj(), log)
+			cache.TASCache().UpdateNonTASUsage(background, log)
 			features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, tc.enabled)
 			snapshot, err := cache.Snapshot(ctx)
 			if err != nil {
