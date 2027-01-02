@@ -457,7 +457,7 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 	log.V(3).Info("Reconciling Job")
 
 	// Attempt to retrieve an existing workload (if any) for this job.
-	wl, err := r.ensureOneWorkload(ctx, job)
+	wl, slicePred, err := r.ensureOneWorkload(ctx, job)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -491,7 +491,7 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 
 	if wl == nil {
 		log.V(3).Info("The workload is nil, handle job with no workload")
-		if err := r.handleJobWithNoWorkload(ctx, job, object); err != nil {
+		if err := r.handleJobWithNoWorkload(ctx, job, object, slicePred); err != nil {
 			return ctrl.Result{}, fmt.Errorf("handling job with no Workload: %w", err)
 		}
 		return ctrl.Result{}, nil
@@ -511,7 +511,7 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 	}
 
 	if job.IsSuspended() {
-		return r.reconcileSuspendedJob(ctx, job, wl)
+		return r.reconcileSuspendedJob(ctx, job, wl, slicePred)
 	}
 
 	if done, result, err := r.reconcileNotAdmittedJob(ctx, job, wl); done {
@@ -810,9 +810,9 @@ func (r *JobReconciler) reconcileEvicted(ctx context.Context, job GenericJob, wl
 	return false, ctrl.Result{}, nil
 }
 
-func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJob, wl *kueue.Workload) (ctrl.Result, error) {
+func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJob, wl *kueue.Workload, slicePred slicePredecessor) (ctrl.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
-	wl, err := r.admittedSliceReplacedByProbe(ctx, job, wl)
+	wl, err := r.admittedSliceReplacedByProbe(ctx, job, wl, slicePred)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -852,14 +852,18 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
 // Otherwise it returns wl.
 // The job reconciler gets the pending probe while the slice it replaces holds the admission.
 // A suspended job, for example one whose previous slice was preempted, must start on that admitted slice.
-func (r *JobReconciler) admittedSliceReplacedByProbe(ctx context.Context, job GenericJob, wl *kueue.Workload) (*kueue.Workload, error) {
+func (r *JobReconciler) admittedSliceReplacedByProbe(ctx context.Context, job GenericJob, wl *kueue.Workload, slicePred slicePredecessor) (*kueue.Workload, error) {
 	key := workloadslicing.ReplacementForKey(wl)
 	if !WorkloadSliceEnabled(job) || key == nil || workload.HasQuotaReservation(wl) {
 		return wl, nil
 	}
-	active, err := workloadslicing.FindLatestActiveWorkload(ctx, r.client, job.Object(), job.GVK())
-	if err != nil {
-		return nil, err
+	active := slicePred.slice
+	if !slicePred.resolved {
+		var err error
+		active, err = workloadslicing.FindLatestActiveWorkload(ctx, r.client, job.Object(), job.GVK())
+		if err != nil {
+			return nil, err
+		}
 	}
 	// A slice that is being deleted must not start the job.
 	// The job reconciler does not get that slice while the probe is pending.
@@ -1027,11 +1031,8 @@ func QueueNameChange(ctx context.Context, c client.Client, job GenericJob, wl *k
 	return nil
 }
 
-// updateWorkloadPriorityAndQueueName includes eligible pending queue changes in
-// each priority write to prevent admission from observing a split state.
-// Lifecycle checks and custom handlers retain control over queue-change eligibility.
-func (r *JobReconciler) updateWorkloadPriorityAndQueueName(ctx context.Context, job GenericJob, wls ...*kueue.Workload) error {
-	prepareQueueNameChange := func(wl *kueue.Workload) {
+func (r *JobReconciler) prepareQueueNameChange(ctx context.Context, job GenericJob) func(*kueue.Workload) {
+	return func(wl *kueue.Workload) {
 		// A reserved workload can still change its WorkloadPriorityClass, but
 		// cannot move queues. Do not let an illegal queue change block priority.
 		if !job.IsSuspended() || workload.IsAdmitted(wl) || workload.HasQuotaReservation(wl) ||
@@ -1050,7 +1051,13 @@ func (r *JobReconciler) updateWorkloadPriorityAndQueueName(ctx context.Context, 
 			wl.Spec.QueueName = QueueName(job)
 		}
 	}
-	return updateWorkloadPriority(ctx, r.client, r.record, job.Object(), getCustomPriorityClassFuncFromJob(job), prepareQueueNameChange, wls...)
+}
+
+// updateWorkloadPriorityAndQueueName includes eligible pending queue changes in
+// each priority write to prevent admission from observing a split state.
+// Lifecycle checks and custom handlers retain control over queue-change eligibility.
+func (r *JobReconciler) updateWorkloadPriorityAndQueueName(ctx context.Context, job GenericJob, wls ...*kueue.Workload) error {
+	return updateWorkloadPriority(ctx, r.client, r.record, job.Object(), getCustomPriorityClassFuncFromJob(job), r.prepareQueueNameChange(ctx, job), wls...)
 }
 
 func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob GenericJob, ancestorJob client.Object) (bool, error) {
@@ -1241,35 +1248,56 @@ func (m *IntegrationManager) FindAncestorJobManagedByKueue(ctx context.Context, 
 	}
 }
 
-// syncWorkloadSliceState applies a priority-class label change and the partial-preemption
-// opt-in to the slices a compatible scale decision leaves live. Slice compatibility only
-// considers the pod set shape, so these job-level changes arrive here with the old values
-// still on the slice.
+// slicePredecessor carries the surviving quota-reserved slice already resolved
+// by workloadslicing.Manager.Plan so downstream helpers do not re-list the chain.
+type slicePredecessor struct {
+	resolved bool
+	slice    *kueue.Workload
+}
+
+// syncWorkloadSliceState applies planned PodSet count updates, a priority-class
+// label change, and the partial-preemption opt-in to the slices a compatible
+// scale decision leaves live. When both counts and priority change on the
+// selected slice, priority is resolved first and both are written in one update
+// so a missing priority class never leaves a partially updated slice.
 //
 // While a scale-up waits for quota the admitted slice is kept alongside its
-// pending replacement and only the replacement is returned, but both are
+// pending replacement and only the replacement is selected, but both are
 // ordered against other Workloads during preemption, so updating one alone
-// would split the Job's priority. wl is nil when a new slice is to be created.
-func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJob, object client.Object, wl *kueue.Workload) error {
+// would split the Job's priority. decision.Selected is nil when a new slice is
+// to be created.
+func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJob, decision *workloadslicing.Decision) error {
 	log := ctrl.LoggerFrom(ctx)
 
-	// Quota-reserved rather than admitted: FindLatestActiveWorkload selects on
-	// the reservation, and the distinction is what makes the skip below matter.
-	retained, err := workloadslicing.FindLatestActiveWorkload(ctx, r.client, object, job.GVK())
-	if err != nil {
-		return err
-	}
+	wl := decision.Selected
+	retained := decision.Retained
 	live := []*kueue.Workload{wl}
 	if retained != nil && (wl == nil || retained.Name != wl.Name) {
 		log.V(4).Info("Workload slice priority applies to the replacement and to the quota-reserved slice it is waiting behind",
 			"replacement", klog.KObj(wl), "retained", klog.KObj(retained))
 		live = append(live, retained)
 	}
+
+	prepareQueue := r.prepareQueueNameChange(ctx, job)
+	countsWritten := false
+	prepareUpdate := func(target *kueue.Workload) {
+		prepareQueue(target)
+		if target == wl && decision.UpdatedPodSetCounts != nil {
+			workload.ApplyPodSetCounts(target, decision.UpdatedPodSetCounts)
+			countsWritten = true
+		}
+	}
 	// The quota-reserved/no-priorityClassRef legality check lives in
 	// UpdateWorkloadPriority so the ordinary Job and LeaderWorkerSet paths, which
 	// reach the shared helper without this caller's filtering, get the same guard.
-	if err := r.updateWorkloadPriorityAndQueueName(ctx, job, live...); err != nil {
+	if err := updateWorkloadPriority(ctx, r.client, r.record, job.Object(), getCustomPriorityClassFuncFromJob(job), prepareUpdate, live...); err != nil {
 		return err
+	}
+	if wl != nil && decision.UpdatedPodSetCounts != nil && !countsWritten {
+		workload.ApplyPodSetCounts(wl, decision.UpdatedPodSetCounts)
+		if err := r.client.Update(ctx, wl); err != nil {
+			return fmt.Errorf("failed to update workload's pod set counts: %w", err)
+		}
 	}
 	return UpdatePartialPreemptionAnnotation(ctx, r.client, job.Object(), live...)
 }
@@ -1312,19 +1340,21 @@ func workloadOwnedBy(wl *kueue.Workload, job GenericJob) bool {
 // ensureOneWorkload will query for the single matched workload corresponding to job and return it.
 // If there are more than one workload, we should delete the excess ones.
 // The returned workload could be nil.
-func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob) (*kueue.Workload, error) {
+func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob) (*kueue.Workload, slicePredecessor, error) {
 	if prebuiltWorkload := PrebuiltWorkloadNameFor(job.Object()); prebuiltWorkload != "" {
-		return r.ensurePrebuiltWorkload(ctx, prebuiltWorkload, job)
+		wl, err := r.ensurePrebuiltWorkload(ctx, prebuiltWorkload, job)
+		return wl, slicePredecessor{}, err
 	}
 
 	// If workload slicing is enabled for this job, use the slice-based processing path.
 	if WorkloadSliceEnabled(job) {
-		if wl, done, err := r.ensureWorkloadSlices(ctx, job); done {
-			return wl, err
+		if wl, pred, done, err := r.ensureWorkloadSlices(ctx, job); done {
+			return wl, pred, err
 		}
 	}
 
-	return r.ensureMatchingWorkload(ctx, job)
+	wl, err := r.ensureMatchingWorkload(ctx, job)
+	return wl, slicePredecessor{}, err
 }
 
 // ensurePrebuiltWorkload adopts the prebuilt Workload wlName for job and returns it.
@@ -1424,41 +1454,47 @@ func (r *JobReconciler) ensurePrebuiltWorkload(ctx context.Context, wlName strin
 	return wl, nil
 }
 
-// ensureWorkloadSlices ensures the Workload slices for job and returns the current slice.
+// ensureWorkloadSlices plans and applies the Workload slice decision for job and
+// returns the selected slice along with the resolved retained predecessor.
 // It returns done=false when the slices are incompatible with job and the regular path must be used.
-func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob) (*kueue.Workload, bool, error) {
+func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob) (*kueue.Workload, slicePredecessor, bool, error) {
 	jobObj := job.Object()
 
 	podSets, err := JobPodSets(ctx, job, r.client)
 	if err != nil {
-		return nil, true, fmt.Errorf("failed to retrieve pod sets from job: %w", err)
+		return nil, slicePredecessor{}, true, fmt.Errorf("failed to retrieve pod sets from job: %w", err)
 	}
 
 	if err := r.syncCustomAnnotations(ctx, job); err != nil {
-		return nil, true, err
+		return nil, slicePredecessor{}, true, err
 	}
 
 	// Workload slices allow modifications only to PodSet.Count.
 	// Any other changes will result in the slice being marked as incompatible,
 	// and the caller will fall back to ensureMatchingWorkload.
-	wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, jobObj, job.GVK())
+	decision, err := r.workloadSlices.Plan(ctx, podSets, jobObj, job.GVK())
 	if err != nil {
-		return nil, true, err
-	}
-	if !compatible {
-		return nil, false, nil
+		return nil, slicePredecessor{}, true, err
 	}
 
-	if err := r.syncWorkloadSliceState(ctx, job, jobObj, wl); err != nil {
-		return nil, true, err
+	if err := r.workloadSlices.ApplyCleanup(ctx, decision); err != nil {
+		return nil, slicePredecessor{}, true, err
 	}
-	if wl != nil {
-		if err := UpdateWaitForPodsReady(ctx, r.client, r.record, jobObj, wl); err != nil {
-			return nil, true, err
+
+	if !decision.Compatible {
+		return nil, slicePredecessor{}, false, nil
+	}
+
+	if err := r.syncWorkloadSliceState(ctx, job, decision); err != nil {
+		return nil, slicePredecessor{}, true, err
+	}
+	if decision.Selected != nil {
+		if err := UpdateWaitForPodsReady(ctx, r.client, r.record, jobObj, decision.Selected); err != nil {
+			return nil, slicePredecessor{}, true, err
 		}
 	}
 
-	return wl, true, nil
+	return decision.Selected, slicePredecessor{resolved: true, slice: decision.Retained}, true, nil
 }
 
 // syncCustomAnnotations merges the custom annotations of job into its annotations and patches job if they changed.
@@ -2319,6 +2355,10 @@ func (r *JobReconciler) finalizeJob(ctx context.Context, job GenericJob) error {
 
 // constructWorkload will derive a workload from the corresponding job.
 func (r *JobReconciler) constructWorkload(ctx context.Context, job GenericJob) (*kueue.Workload, error) {
+	return r.constructWorkloadWithSlicePredecessor(ctx, job, slicePredecessor{})
+}
+
+func (r *JobReconciler) constructWorkloadWithSlicePredecessor(ctx context.Context, job GenericJob, slicePred slicePredecessor) (*kueue.Workload, error) {
 	if cj, implements := job.(ComposableJob); implements {
 		wl, err := cj.ConstructComposableWorkload(ctx, r.client, r.record, r.labelKeysToCopy, r.annotationsToCopy)
 		if err != nil {
@@ -2326,7 +2366,7 @@ func (r *JobReconciler) constructWorkload(ctx context.Context, job GenericJob) (
 		}
 		return wl, nil
 	}
-	return ConstructWorkload(ctx, r.client, job, r.labelKeysToCopy, r.annotationsToCopy)
+	return constructWorkloadWithSlicePredecessor(ctx, r.client, job, r.labelKeysToCopy, r.annotationsToCopy, slicePred)
 }
 
 // newWorkloadName generates a new workload name for the given job, incorporating the job's name, UID,
@@ -2350,6 +2390,16 @@ func newWorkloadName(job GenericJob, probeExtra string) string {
 }
 
 func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, labelKeysToCopy, annotationsToCopy sets.Set[string]) (*kueue.Workload, error) {
+	return constructWorkloadWithSlicePredecessor(ctx, c, job, labelKeysToCopy, annotationsToCopy, slicePredecessor{})
+}
+
+func constructWorkloadWithSlicePredecessor(
+	ctx context.Context,
+	c client.Client,
+	job GenericJob,
+	labelKeysToCopy, annotationsToCopy sets.Set[string],
+	slicePred slicePredecessor,
+) (*kueue.Workload, error) {
 	log := ctrl.LoggerFrom(ctx)
 	object := job.Object()
 
@@ -2359,7 +2409,7 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
 	}
 	extra := ""
 	if ElasticPartialScaleUpEnabled(job) {
-		extra, err = prepareWorkloadSliceForScaleUp(ctx, c, job, podSets)
+		extra, err = prepareWorkloadSliceForScaleUp(ctx, c, job, podSets, slicePred)
 		if err != nil {
 			return nil, err
 		}
@@ -2384,11 +2434,15 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
 	return wl, nil
 }
 
-func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job GenericJob, podSets []kueue.PodSet) (string, error) {
-	object := job.Object()
-	prevWl, err := workloadslicing.FindLatestActiveWorkload(ctx, c, object, job.GVK())
-	if err != nil {
-		return "", err
+func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job GenericJob, podSets []kueue.PodSet, slicePred slicePredecessor) (string, error) {
+	prevWl := slicePred.slice
+	if !slicePred.resolved {
+		object := job.Object()
+		var err error
+		prevWl, err = workloadslicing.FindLatestActiveWorkload(ctx, c, object, job.GVK())
+		if err != nil {
+			return "", err
+		}
 	}
 	extra := ""
 	if prevWl != nil {
@@ -2429,7 +2483,7 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
 }
 
 // prepareWorkloadSlice adds necessary workload slice annotations.
-func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJob, wl *kueue.Workload) error {
+func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJob, wl *kueue.Workload, slicePred slicePredecessor) error {
 	// Annotate the workload to indicate that elastic-job support is enabled.
 	// This annotation makes it possible to distinguish workloads with elastic-job
 	// support directly at the workload level, without requiring access to the
@@ -2437,33 +2491,42 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
 	// MultiKueue workload controller, where the Job may not be immediately available.
 	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
 
-	// Lookup existing slice for a given job.
-	workloadSlices, err := workloadslicing.FindNotFinishedWorkloads(ctx, clnt, job.Object(), job.GVK())
-	if err != nil {
-		return fmt.Errorf("failure looking up workload slices: %w", err)
+	var oldSlice *kueue.Workload
+	if slicePred.resolved {
+		oldSlice = slicePred.slice
+	} else {
+		// Lookup existing slice for a given job.
+		workloadSlices, err := workloadslicing.FindNotFinishedWorkloads(ctx, clnt, job.Object(), job.GVK())
+		if err != nil {
+			return fmt.Errorf("failure looking up workload slices: %w", err)
+		}
+
+		switch len(workloadSlices) {
+		case 0:
+		case 1:
+			oldSlice = &workloadSlices[0]
+		default:
+			// Any other slices length is invalid. I.E, we expect to have at most 1 "current/old" workload slice.
+			// Failing here, would trigger job re-processing, and hopefully giving a chance to clear up (preempt/deactivate)
+			// old slice.
+			return fmt.Errorf("unexpected workload-slices count: %d", len(workloadSlices))
+		}
 	}
 
-	switch len(workloadSlices) {
-	case 0:
+	if oldSlice == nil {
 		// First workload - set origin name to itself.
 		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, wl.Name)
 		return nil
-	case 1:
-		// Scale-up event - link to old slice and carry origin name.
-		oldSlice := workloadSlices[0]
-		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(&oldSlice)))
-		originName := oldSlice.Annotations[kueue.WorkloadSliceNameAnnotation]
-		if originName == "" {
-			originName = oldSlice.Name
-		}
-		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, originName)
-		return nil
-	default:
-		// Any other slices length is invalid. I.E, we expect to have at most 1 "current/old" workload slice.
-		// Failing here, would trigger job re-processing, and hopefully giving a chance to clear up (preempt/deactivate)
-		// old slice.
-		return fmt.Errorf("unexpected workload-slices count: %d", len(workloadSlices))
 	}
+
+	// Scale-up event - link to old slice and carry origin name.
+	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(oldSlice)))
+	originName := oldSlice.Annotations[kueue.WorkloadSliceNameAnnotation]
+	if originName == "" {
+		originName = oldSlice.Name
+	}
+	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, originName)
+	return nil
 }
 
 func getCustomPriorityClassFuncFromJob(job GenericJob) func() string {
@@ -2490,6 +2553,10 @@ func PrepareWorkloadPriority(ctx context.Context, c client.Client, r events.Even
 // active is used to set the active field of the workload. If active is nil, the workload will be set to active by default.
 // for the existing workload, the original active status should be retained.
 func (r *JobReconciler) prepareWorkload(ctx context.Context, job GenericJob, wl *kueue.Workload, active *bool) error {
+	return r.prepareWorkloadWithSlicePredecessor(ctx, job, wl, active, slicePredecessor{})
+}
+
+func (r *JobReconciler) prepareWorkloadWithSlicePredecessor(ctx context.Context, job GenericJob, wl *kueue.Workload, active *bool, slicePred slicePredecessor) error {
 	if features.Enabled(features.AdmissionGatedBy) {
 		PropagateAdmissionGatedByAnnotation(job.Object(), wl)
 	}
@@ -2506,7 +2573,7 @@ func (r *JobReconciler) prepareWorkload(ctx context.Context, job GenericJob, wl 
 	// exists to protect them.
 	workloadSliceEnabled := WorkloadSliceEnabled(job)
 	if workloadSliceEnabled {
-		if err := prepareWorkloadSlice(ctx, r.client, job, wl); err != nil {
+		if err := prepareWorkloadSlice(ctx, r.client, job, wl, slicePred); err != nil {
 			return err
 		}
 	}
@@ -2678,7 +2745,7 @@ func assignQueueLabels(ctx context.Context, labels map[string]string, wl *kueue.
 	}
 }
 
-func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job GenericJob, object client.Object) error {
+func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job GenericJob, object client.Object, slicePred slicePredecessor) error {
 	log := ctrl.LoggerFrom(ctx)
 
 	prebuiltWorkload := PrebuiltWorkloadNameFor(job.Object())
@@ -2717,11 +2784,11 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 	}
 
 	// Create the corresponding workload.
-	wl, err := r.constructWorkload(ctx, job)
+	wl, err := r.constructWorkloadWithSlicePredecessor(ctx, job, slicePred)
 	if err != nil {
 		return err
 	}
-	err = r.prepareWorkload(ctx, job, wl, wl.Spec.Active)
+	err = r.prepareWorkloadWithSlicePredecessor(ctx, job, wl, wl.Spec.Active, slicePred)
 	if err != nil {
 		return err
 	}

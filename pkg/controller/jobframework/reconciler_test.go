@@ -4085,3 +4085,443 @@ func TestReconcilePrebuiltWorkloadFinishesReplacedSlice(t *testing.T) {
 		}
 	}
 }
+
+func TestReconcileWorkloadSliceSingleDecision(t *testing.T) {
+	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
+	now := time.Now().Truncate(time.Second)
+
+	t.Run("count and priority class change are written in a single update with one list", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+		ctx, _ := utiltesting.ContextWithLog(t)
+
+		baseWPC := utiltestingapi.MakeWorkloadPriorityClass("base-wpc").PriorityValue(10).Obj()
+		highWPC := utiltestingapi.MakeWorkloadPriorityClass("high-wpc").PriorityValue(100).Obj()
+		obj := testingjob.MakeJob("job", "ns").UID("job-uid").Queue("q").Suspend(true).
+			Parallelism(10).
+			WorkloadPriorityClass(highWPC.Name).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).Obj()
+		wl := utiltestingapi.MakeWorkload("job-slice", "ns").
+			ControllerReference(gvk, obj.Name, string(obj.UID)).
+			Queue("q").
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "job-slice").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Obj()).
+			WorkloadPriorityClassRef(baseWPC.Name).
+			Priority(baseWPC.Value).
+			Obj()
+
+		var listCalls, updateCalls int
+		cl := utiltesting.NewClientBuilder().
+			WithObjects(utiltesting.MakeNamespace("ns"), baseWPC, highWPC, obj, wl).
+			WithStatusSubresource(&kueue.Workload{}).
+			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*kueue.WorkloadList); ok {
+						listCalls++
+					}
+					return c.List(ctx, list, opts...)
+				},
+				Update: func(ctx context.Context, c client.WithWatch, u client.Object, opts ...client.UpdateOption) error {
+					if _, ok := u.(*kueue.Workload); ok {
+						updateCalls++
+					}
+					return c.Update(ctx, u, opts...)
+				},
+			}).
+			Build()
+
+		mgj := mocks.NewMockGenericJob(gomock.NewController(t))
+		mgj.EXPECT().Object().Return(obj).AnyTimes()
+		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+		mgj.EXPECT().IsSuspended().Return(true).AnyTimes()
+		mgj.EXPECT().IsActive().Return(false).AnyTimes()
+		mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
+		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return([]kueue.PodSet{
+			*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Obj(),
+		}, nil).AnyTimes()
+
+		rec := NewReconciler(cl, &utiltesting.EventRecorder{})
+		if _, err := rec.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}, mgj); err != nil {
+			t.Fatalf("ReconcileGenericJob failed: %v", err)
+		}
+
+		if listCalls != 1 {
+			t.Errorf("Workload List calls = %d, want 1", listCalls)
+		}
+		if updateCalls != 1 {
+			t.Errorf("Workload Update calls = %d, want 1", updateCalls)
+		}
+		got := &kueue.Workload{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), got); err != nil {
+			t.Fatalf("Get workload failed: %v", err)
+		}
+		if got.Spec.PodSets[0].Count != 10 {
+			t.Errorf("PodSet count = %d, want 10", got.Spec.PodSets[0].Count)
+		}
+		if got.Spec.PriorityClassRef == nil || got.Spec.PriorityClassRef.Name != highWPC.Name {
+			t.Errorf("PriorityClassRef = %v, want %q", got.Spec.PriorityClassRef, highWPC.Name)
+		}
+		if got.Spec.Priority == nil || *got.Spec.Priority != highWPC.Value {
+			t.Errorf("Priority = %v, want %d", got.Spec.Priority, highWPC.Value)
+		}
+	})
+
+	t.Run("missing priority class leaves podset count unwritten", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+		ctx, _ := utiltesting.ContextWithLog(t)
+
+		baseWPC := utiltestingapi.MakeWorkloadPriorityClass("base-wpc").PriorityValue(10).Obj()
+		obj := testingjob.MakeJob("job", "ns").UID("job-uid").Queue("q").Suspend(true).
+			Parallelism(10).
+			WorkloadPriorityClass("missing-wpc").
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).Obj()
+		wl := utiltestingapi.MakeWorkload("job-slice", "ns").
+			ControllerReference(gvk, obj.Name, string(obj.UID)).
+			Queue("q").
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "job-slice").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Obj()).
+			WorkloadPriorityClassRef(baseWPC.Name).
+			Priority(baseWPC.Value).
+			Obj()
+
+		var updateCalls int
+		cl := utiltesting.NewClientBuilder().
+			WithObjects(utiltesting.MakeNamespace("ns"), baseWPC, obj, wl).
+			WithStatusSubresource(&kueue.Workload{}).
+			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, u client.Object, opts ...client.UpdateOption) error {
+					if _, ok := u.(*kueue.Workload); ok {
+						updateCalls++
+					}
+					return c.Update(ctx, u, opts...)
+				},
+			}).
+			Build()
+
+		mgj := mocks.NewMockGenericJob(gomock.NewController(t))
+		mgj.EXPECT().Object().Return(obj).AnyTimes()
+		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+		mgj.EXPECT().IsSuspended().Return(true).AnyTimes()
+		mgj.EXPECT().IsActive().Return(false).AnyTimes()
+		mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
+		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return([]kueue.PodSet{
+			*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Obj(),
+		}, nil).AnyTimes()
+
+		rec := NewReconciler(cl, &utiltesting.EventRecorder{})
+		_, err := rec.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}, mgj)
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("ReconcileGenericJob error = %v, want NotFound", err)
+		}
+
+		if updateCalls != 0 {
+			t.Errorf("Workload Update calls = %d, want 0", updateCalls)
+		}
+		got := &kueue.Workload{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), got); err != nil {
+			t.Fatalf("Get workload failed: %v", err)
+		}
+		if got.Spec.PodSets[0].Count != 5 {
+			t.Errorf("PodSet count = %d, want 5 (unchanged)", got.Spec.PodSets[0].Count)
+		}
+		if got.Spec.PriorityClassRef == nil || got.Spec.PriorityClassRef.Name != baseWPC.Name {
+			t.Errorf("PriorityClassRef = %v, want %q", got.Spec.PriorityClassRef, baseWPC.Name)
+		}
+	})
+
+	t.Run("count-only update failure is returned", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+		ctx, _ := utiltesting.ContextWithLog(t)
+
+		errUpdate := errors.New("update failed")
+		obj := testingjob.MakeJob("job", "ns").UID("job-uid").Queue("q").Suspend(true).
+			Parallelism(1).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).Obj()
+		wl := utiltestingapi.MakeWorkload("job-slice", "ns").
+			ControllerReference(gvk, obj.Name, string(obj.UID)).
+			Queue("q").
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "job-slice").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Obj()).
+			Obj()
+
+		cl := utiltesting.NewClientBuilder().
+			WithObjects(utiltesting.MakeNamespace("ns"), obj, wl).
+			WithStatusSubresource(&kueue.Workload{}).
+			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, u client.Object, opts ...client.UpdateOption) error {
+					if _, ok := u.(*kueue.Workload); ok {
+						return errUpdate
+					}
+					return c.Update(ctx, u, opts...)
+				},
+			}).
+			Build()
+
+		mgj := mocks.NewMockGenericJob(gomock.NewController(t))
+		mgj.EXPECT().Object().Return(obj).AnyTimes()
+		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+		mgj.EXPECT().IsSuspended().Return(true).AnyTimes()
+		mgj.EXPECT().IsActive().Return(false).AnyTimes()
+		mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
+		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return([]kueue.PodSet{
+			*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Obj(),
+		}, nil).AnyTimes()
+
+		rec := NewReconciler(cl, &utiltesting.EventRecorder{})
+		_, err := rec.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}, mgj)
+		if !errors.Is(err, errUpdate) {
+			t.Fatalf("ReconcileGenericJob error = %v, want %v", err, errUpdate)
+		}
+	})
+
+	t.Run("scale-up after finishing surplus slice lists chain once and links retained slice", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+		features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, true)
+		ctx, _ := utiltesting.ContextWithLog(t)
+
+		obj := testingjob.MakeJob("job", "ns").UID("job-uid").Queue("q").Suspend(false).
+			Parallelism(5).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			SetAnnotation(kueueconstants.ElasticJobScaleUpStrategyAnnotationKey, kueueconstants.ElasticJobScaleUpStrategyPartial).Obj()
+		obj.Generation = 2
+
+		slice1 := utiltestingapi.MakeWorkload("job-1", "ns").
+			ControllerReference(gvk, obj.Name, string(obj.UID)).
+			Queue("q").
+			Creation(now.Add(-time.Minute)).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "job-1").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+				utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(1).Obj(),
+			).Obj(), now.Add(-time.Minute)).
+			Obj()
+		slice2 := utiltestingapi.MakeWorkload("job-2", "ns").
+			ControllerReference(gvk, obj.Name, string(obj.UID)).
+			Queue("q").
+			Creation(now).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "job-1").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+				utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(3).Obj(),
+			).Obj(), now).
+			Obj()
+
+		var listCalls int
+		cl := utiltesting.NewClientBuilder().
+			WithObjects(utiltesting.MakeNamespace("ns"), obj, slice1, slice2).
+			WithStatusSubresource(&kueue.Workload{}).
+			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*kueue.WorkloadList); ok {
+						listCalls++
+					}
+					return c.List(ctx, list, opts...)
+				},
+			}).
+			Build()
+
+		mgj := mocks.NewMockGenericJob(gomock.NewController(t))
+		mgj.EXPECT().Object().Return(obj).AnyTimes()
+		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+		mgj.EXPECT().IsSuspended().Return(false).AnyTimes()
+		mgj.EXPECT().IsActive().Return(true).AnyTimes()
+		mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
+		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return([]kueue.PodSet{
+			*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Obj(),
+		}, nil).AnyTimes()
+
+		rec := NewReconciler(cl, &utiltesting.EventRecorder{})
+		if _, err := rec.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}, mgj); err != nil {
+			t.Fatalf("ReconcileGenericJob failed: %v", err)
+		}
+
+		if listCalls != 1 {
+			t.Errorf("Workload List calls = %d, want 1", listCalls)
+		}
+
+		gotSlice1 := &kueue.Workload{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(slice1), gotSlice1); err != nil {
+			t.Fatalf("Get slice1 failed: %v", err)
+		}
+		if !workload.IsFinished(gotSlice1) {
+			t.Error("expected surplus slice1 to be marked Finished")
+		}
+
+		var created *kueue.Workload
+		list := &kueue.WorkloadList{}
+		if err := cl.List(ctx, list, client.InNamespace("ns")); err != nil {
+			t.Fatalf("List workloads failed: %v", err)
+		}
+		for i := range list.Items {
+			w := &list.Items[i]
+			if w.Name != slice1.Name && w.Name != slice2.Name {
+				created = w
+				break
+			}
+		}
+		if created == nil {
+			t.Fatal("expected a new replacement slice to be created")
+		}
+		if got := created.Annotations[workloadslicing.WorkloadSliceReplacementFor]; got != string(workload.Key(slice2)) {
+			t.Errorf("WorkloadSliceReplacementFor = %q, want %q", got, workload.Key(slice2))
+		}
+		if got := created.Annotations[kueue.WorkloadSliceNameAnnotation]; got != "job-1" {
+			t.Errorf("WorkloadSliceNameAnnotation = %q, want %q", got, "job-1")
+		}
+	})
+
+	t.Run("suspended job with pending replacement reuses retained admitted slice without re-listing", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+		ctx, _ := utiltesting.ContextWithLog(t)
+
+		obj := testingjob.MakeJob("job", "ns").UID("job-uid").Queue("q").Suspend(true).
+			Parallelism(5).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).Obj()
+		admitted := utiltestingapi.MakeWorkload("job-1", "ns").
+			ControllerReference(gvk, obj.Name, string(obj.UID)).
+			Queue("q").
+			Creation(now.Add(-time.Minute)).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "job-1").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+				utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(2).Obj(),
+			).Obj(), now.Add(-time.Minute)).
+			AdmittedAt(true, now.Add(-time.Minute)).
+			Obj()
+		pending := utiltestingapi.MakeWorkload("job-2", "ns").
+			ControllerReference(gvk, obj.Name, string(obj.UID)).
+			Queue("q").
+			Creation(now).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "job-1").
+			Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(admitted))).
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Obj()).
+			Obj()
+
+		var listCalls int
+		cl := utiltesting.NewClientBuilder().
+			WithObjects(utiltesting.MakeNamespace("ns"), obj, admitted, pending).
+			WithStatusSubresource(&kueue.Workload{}).
+			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*kueue.WorkloadList); ok {
+						listCalls++
+					}
+					return c.List(ctx, list, opts...)
+				},
+			}).
+			Build()
+
+		mgj := mocks.NewMockGenericJob(gomock.NewController(t))
+		mgj.EXPECT().Object().Return(obj).AnyTimes()
+		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+		mgj.EXPECT().IsSuspended().Return(true).AnyTimes()
+		mgj.EXPECT().IsActive().Return(false).AnyTimes()
+		mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
+		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return([]kueue.PodSet{
+			*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Obj(),
+		}, nil).AnyTimes()
+		mgj.EXPECT().RunWithPodSetsInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+		rec := NewReconciler(cl, &utiltesting.EventRecorder{})
+		if _, err := rec.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}, mgj); err != nil {
+			t.Fatalf("ReconcileGenericJob failed: %v", err)
+		}
+
+		if listCalls != 1 {
+			t.Errorf("Workload List calls = %d, want 1", listCalls)
+		}
+	})
+
+	t.Run("incompatible slice applies cleanup before fallback suspension patch fails", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+		features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
+		ctx, _ := utiltesting.ContextWithLog(t)
+
+		errSuspend := errors.New("suspend patch failed")
+		obj := testingjob.MakeJob("job", "ns").UID("job-uid").Queue("q").Suspend(false).
+			Parallelism(5).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").Obj()
+		admitted := utiltestingapi.MakeWorkload("job-1", "ns").
+			ControllerReference(gvk, obj.Name, string(obj.UID)).
+			Queue("q").
+			Creation(now.Add(-time.Minute)).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "job-1").
+			Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+			PodSets(*utiltestingapi.MakePodSet("workers", 3).Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+				utiltestingapi.MakePodSetAssignment("workers").Count(3).Obj(),
+			).Obj(), now.Add(-time.Minute)).
+			AdmittedAt(true, now.Add(-time.Minute)).
+			Obj()
+		retainedCount := int32(1)
+		admitted.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{
+			RetainedCount: &retainedCount,
+		}
+		replacement := utiltestingapi.MakeWorkload("job-2", "ns").
+			ControllerReference(gvk, obj.Name, string(obj.UID)).
+			Queue("q").
+			Creation(now).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "job-1").
+			Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(admitted))).
+			PodSets(*utiltestingapi.MakePodSet("workers", 5).Obj()).
+			Obj()
+
+		cl := utiltesting.NewClientBuilder().
+			WithObjects(utiltesting.MakeNamespace("ns"), obj, admitted, replacement).
+			WithStatusSubresource(&kueue.Workload{}).
+			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, o client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := o.(*batchv1.Job); ok {
+						return errSuspend
+					}
+					return c.Patch(ctx, o, patch, opts...)
+				},
+			}).
+			Build()
+
+		mgj := mocks.NewMockGenericJob(gomock.NewController(t))
+		mgj.EXPECT().Object().Return(obj).AnyTimes()
+		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+		mgj.EXPECT().IsSuspended().Return(false).AnyTimes()
+		mgj.EXPECT().IsActive().Return(true).AnyTimes()
+		mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
+		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return([]kueue.PodSet{
+			*utiltestingapi.MakePodSet("workers-renamed", 5).Obj(),
+		}, nil).AnyTimes()
+		mgj.EXPECT().Suspend().Do(func() {
+			obj.Spec.Suspend = new(true)
+		}).Times(1)
+		mgj.EXPECT().RestorePodSetsInfo(gomock.Any(), gomock.Any()).Return(true).Times(1)
+
+		rec := NewReconciler(cl, &utiltesting.EventRecorder{})
+		_, err := rec.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}, mgj)
+		if !errors.Is(err, errSuspend) {
+			t.Fatalf("ReconcileGenericJob error = %v, want %v", err, errSuspend)
+		}
+
+		gotReplacement := &kueue.Workload{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(replacement), gotReplacement); !apierrors.IsNotFound(err) {
+			t.Errorf("withdrawn replacement slice should be deleted before fallback suspension fails, get error = %v", err)
+		}
+		gotAdmitted := &kueue.Workload{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(admitted), gotAdmitted); err != nil {
+			t.Errorf("admitted slice should remain after failed suspension patch, get error = %v", err)
+		}
+	})
+}
