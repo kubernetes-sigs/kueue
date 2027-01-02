@@ -1446,20 +1446,30 @@ func (s *TASFlavorSnapshot) findReplacementAssignment(
 		trCopy.PodSet.TopologyRequest.PodSetSliceRequiredTopology = effectiveSliceTopology
 		trCopy.PodSet.TopologyRequest.PodSetSliceSize = new(effectiveSliceSize)
 	}
+	candidates := []utiltas.TopologyDomainID{requiredReplacementDomain}
+	if requiredReplacementDomain == "" {
+		candidates = append(s.preferredReplacementDomains(tr, existingAssignment, groupAnchor, wl.Obj.Status.UnhealthyNodes), "")
+	}
+	var replacementAssignment map[kueue.PodSetReference]*utiltas.TopologyAssignment
 	// Node replacement doesn't re-spread an already-admitted Workload, so no
 	// counts are passed and a domain over its spreading limit isn't excluded.
-	replacementAssignment, _, reason := s.findTopologyAssignment(
-		ctx,
-		trCopy,
-		nil,
-		assumedUsage,
-		false,
-		requiredReplacementDomain,
-		wl,
-		nil,
-		nodesEvaluator,
-		draChecker,
-	)
+	for _, targetDomain := range candidates {
+		replacementAssignment, _, reason = s.findTopologyAssignment(
+			ctx,
+			trCopy,
+			nil,
+			assumedUsage,
+			false,
+			targetDomain,
+			wl,
+			nil,
+			nodesEvaluator,
+			draChecker,
+		)
+		if reason == "" && replacementAssignment != nil && len(replacementAssignment[tr.PodSet.Name].Domains) > 0 {
+			break
+		}
+	}
 	if reason != "" {
 		return nil, nil, reason
 	}
@@ -1672,6 +1682,79 @@ func (s *TASFlavorSnapshot) requiredReplacementDomain(tr *TASPodSetRequests, ta 
 		return domain.id
 	}
 	return ""
+}
+
+// preferredReplacementDomains returns soft-anchor domain IDs ordered from the
+// PodSet's preferred level up to the coarsest non-root level whenever every
+// healthy member of the PodSet and its PodSet group shares a single ancestor
+// domain at that level. It returns nil if the topology request is not
+// preferred, if no healthy assignment resolves in the snapshot, or if healthy
+// members do not share any non-root ancestor.
+func (s *TASFlavorSnapshot) preferredReplacementDomains(
+	tr *TASPodSetRequests,
+	ta *utiltas.TopologyAssignment,
+	groupAnchor []utiltas.TopologyDomainAssignment,
+	unhealthyNodes []kueue.UnhealthyNode,
+) []utiltas.TopologyDomainID {
+	if !isPreferred(tr.PodSet.TopologyRequest) {
+		return nil
+	}
+	levelIdx, found := s.resolveLevelIdx(*tr.PodSet.TopologyRequest.Preferred)
+	if !found {
+		return nil
+	}
+	if len(ta.Domains) == 0 && len(groupAnchor) == 0 {
+		return nil
+	}
+
+	unhealthy := sets.New[string]()
+	for _, n := range unhealthyNodes {
+		unhealthy.Insert(n.Name)
+	}
+
+	nodeLevel := len(s.levelKeys) - 1
+	var domains []*domain
+	collect := func(assignments []utiltas.TopologyDomainAssignment) {
+		for _, assignment := range assignments {
+			if len(assignment.Values) == 0 || unhealthy.Has(assignment.Values[len(assignment.Values)-1]) {
+				continue
+			}
+			d, ok := s.domainsPerLevel[nodeLevel][utiltas.DomainID(assignment.Values)]
+			if !ok {
+				continue
+			}
+			for i := nodeLevel; i > levelIdx; i-- {
+				d = d.parent
+			}
+			domains = append(domains, d)
+		}
+	}
+	collect(ta.Domains)
+	collect(groupAnchor)
+	if len(domains) == 0 {
+		return nil
+	}
+
+	var anchors []utiltas.TopologyDomainID
+	for level := levelIdx; level >= 0; level-- {
+		common := domains[0]
+		same := true
+		for _, d := range domains[1:] {
+			if d != common {
+				same = false
+				break
+			}
+		}
+		if same {
+			anchors = append(anchors, utiltas.DomainID(common.levelValues))
+		}
+		if level > 0 {
+			for i := range domains {
+				domains[i] = domains[i].parent
+			}
+		}
+	}
+	return anchors
 }
 
 // domainForAssignmentValues resolves the domain referenced by a serialized
@@ -2356,6 +2439,10 @@ func (s *TASFlavorSnapshot) levelKey(topologyRequest *kueue.PodSetTopologyReques
 
 func isRequired(tr *kueue.PodSetTopologyRequest) bool {
 	return tr != nil && tr.Required != nil
+}
+
+func isPreferred(tr *kueue.PodSetTopologyRequest) bool {
+	return tr != nil && tr.Preferred != nil
 }
 
 func isUnconstrained(tr *kueue.PodSetTopologyRequest, tasRequests *TASPodSetRequests) bool {
