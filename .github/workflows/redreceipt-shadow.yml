@@ -26,26 +26,23 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Select the Go image
+      - name: Select and pull the Go image
         id: go-image
         continue-on-error: true
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          set -euo pipefail
           base=$(git merge-base "$BASE_SHA" HEAD)
-          base_go=$(git show "${base}:go.mod" | awk '$1 == "go" {print $2}')
-          head_go=$(awk '$1 == "go" {print $2}' go.mod)
-          # Both test runs use one toolchain that meets both go.mod requirements.
-          release='^[0-9]+\.[0-9]+\.[0-9]+$'
-          if [[ ! $base_go =~ $release || ! $head_go =~ $release ]]; then
-            echo 'RedReceipt: inconclusive — expected a Go release version in both go.mod files.' >> "$GITHUB_STEP_SUMMARY"
+          image=$(git show "${base}:hack/images/golang/Dockerfile" | awk '$1 == "FROM" {print $2; exit}')
+          if [[ -z "$image" ]]; then
+            echo 'RedReceipt: inconclusive — could not read pinned Go image from hack/images/golang/Dockerfile.' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          version=$(printf '%s\n' "$base_go" "$head_go" | LC_ALL=C sort -V | tail -1)
-          echo "image=golang:$version" >> "$GITHUB_OUTPUT"
-      # Pilot revision with the Go verdict and Docker fixes exercised on the fork.
-      - uses: Joey0v0/kueue/.github/actions/redreceipt@aabf1c8be7b64df0a832662921d90a92b4ca7115
+          docker pull --quiet "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/redreceipt
         if: steps.go-image.outcome == 'success'
         continue-on-error: true
         with:
@@ -57,6 +54,7 @@ jobs:
             GOTOOLCHAIN=local GOCACHE=/tmp/go-build
             go test -mod=vendor -json -count=1 {test-dirs}
           tests: 'pkg/**/*_test.go'
+          support: 'pkg/util/testing/**,pkg/util/testingjobs/**,**/testdata/**'
           # Kueue commits its Go dependencies under vendor/.
           network: none
           timeout-seconds: '360'
