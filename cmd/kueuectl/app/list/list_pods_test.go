@@ -890,6 +890,94 @@ valid-pod-1   1/1     Running   0          <unknown>
 valid-pod-1   1/1     Running   0          <unknown>
 `,
 		},
+		"list pods for running rayjob when another matching rayjob is still pending": {
+			forObjectListItems: []runtime.Object{
+				&rayv1.RayJob{
+					TypeMeta: metav1.TypeMeta{APIVersion: "ray.io/v1", Kind: "RayJob"},
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "train",
+						Namespace: "team-a",
+					},
+					Status: rayv1.RayJobStatus{RayClusterName: "train-cluster"},
+				},
+				&rayv1.RayJob{
+					TypeMeta: metav1.TypeMeta{APIVersion: "ray.io/v1", Kind: "RayJob"},
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "train",
+						Namespace: "team-b",
+					},
+				},
+			},
+			pods: []corev1.Pod{
+				*basePod.Clone().
+					Name("train-a").
+					Namespace("team-a").
+					Label(rayutils.RayClusterLabelKey, "train-cluster").
+					Obj(),
+				*basePod.Clone().
+					Name("unrelated-b").
+					Namespace("team-b").
+					Obj(),
+			},
+			mapperGVKs: []schema.GroupVersionKind{
+				{
+					Group:   "ray.io",
+					Version: "v1",
+					Kind:    "RayJob",
+				}, {
+					Group:   "",
+					Version: "v1",
+					Kind:    "Pod",
+				},
+			},
+			args: []string{"--for", "rayjob/train", "-A"},
+			wantOut: `NAMESPACE   NAME      READY   STATUS    RESTARTS   AGE
+team-a      train-a   1/1     Running   0          <unknown>
+`,
+		},
+		"pending rayjob with no cluster yet prints no resources found": {
+			job: &rayv1.RayJob{
+				Kind:      "RayJob",
+				Name:      "test-job",
+				Namespace: metav1.NamespaceDefault,
+			},
+			pods: []corev1.Pod{},
+			mapperGVKs: []schema.GroupVersionKind{
+				{
+					Group:   "ray.io",
+					Version: "v1",
+					Kind:    "RayJob",
+				}, {
+					Group:   "",
+					Version: "v1",
+					Kind:    "Pod",
+				},
+			},
+			args:    []string{"--for", "rayjob/test-job"},
+			wantOut: "",
+			wantOutErr: `No resources found in default namespace.
+`,
+		},
+		"unsupported --for kind still errors": {
+			job: &corev1.ConfigMap{
+				Kind:      "ConfigMap",
+				Name:      "test-cm",
+				Namespace: metav1.NamespaceDefault,
+			},
+			mapperGVKs: []schema.GroupVersionKind{
+				{
+					Group:   "",
+					Version: "v1",
+					Kind:    "ConfigMap",
+				}, {
+					Group:   "",
+					Version: "v1",
+					Kind:    "Pod",
+				},
+			},
+			args:    []string{"--for", "configmap/test-cm"},
+			wantErr: "unsupported kind: ConfigMap",
+		},
 		"list pods for ray.io/raycluster type": {
 			job: &rayv1.RayCluster{
 				Kind:      "RayCluster",
@@ -1170,18 +1258,11 @@ func mockRESTClient(codec runtime.Codec, tc podTestCase, gotPodsQuery *url.Value
 			case isForObjectRequest && request.URL.Path == fmt.Sprintf("%s/%s", reqPathPrefix, reqJobKind):
 				forObject := forObj
 				if len(tc.forObjectListItems) > 0 {
-					jobs := make([]batchv1.Job, 0, len(tc.forObjectListItems))
-					for _, obj := range tc.forObjectListItems {
-						job, ok := obj.(*batchv1.Job)
-						if !ok {
-							return nil, fmt.Errorf("expected *batchv1.Job in forObjectListItems, got %T", obj)
-						}
-						jobs = append(jobs, *job)
+					list, err := forObjectList(tc.forObjectListItems)
+					if err != nil {
+						return nil, err
 					}
-					jobList := &batchv1.JobList{Items: jobs}
-					jobList.APIVersion = "batch/v1"
-					jobList.Kind = "JobList"
-					forObject = jobList
+					forObject = list
 				} else if tc.forObjectReturnsList {
 					pod, ok := tc.job.(*corev1.Pod)
 					if !ok {
@@ -1227,6 +1308,39 @@ func mockRESTClient(codec runtime.Codec, tc podTestCase, gotPodsQuery *url.Value
 	}
 
 	return mockRestClient, err
+}
+
+func forObjectList(items []runtime.Object) (runtime.Object, error) {
+	switch items[0].(type) {
+	case *batchv1.Job:
+		jobs := make([]batchv1.Job, 0, len(items))
+		for _, obj := range items {
+			job, ok := obj.(*batchv1.Job)
+			if !ok {
+				return nil, fmt.Errorf("expected *batchv1.Job in forObjectListItems, got %T", obj)
+			}
+			jobs = append(jobs, *job)
+		}
+		jobList := &batchv1.JobList{Items: jobs}
+		jobList.APIVersion = "batch/v1"
+		jobList.Kind = "JobList"
+		return jobList, nil
+	case *rayv1.RayJob:
+		jobs := make([]rayv1.RayJob, 0, len(items))
+		for _, obj := range items {
+			job, ok := obj.(*rayv1.RayJob)
+			if !ok {
+				return nil, fmt.Errorf("expected *rayv1.RayJob in forObjectListItems, got %T", obj)
+			}
+			jobs = append(jobs, *job)
+		}
+		jobList := &rayv1.RayJobList{Items: jobs}
+		jobList.APIVersion = "ray.io/v1"
+		jobList.Kind = "RayJobList"
+		return jobList, nil
+	default:
+		return nil, fmt.Errorf("unsupported --for list item type %T", items[0])
+	}
 }
 
 func podsForRequest(pods []corev1.Pod, path string) []corev1.Pod {

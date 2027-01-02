@@ -114,7 +114,7 @@ func NewPodCmd(clientGetter clientgetter.ClientGetter, streams genericiooptions.
 				return nil
 			}
 			for _, target := range o.ForTargets {
-				if len(target.PodLabelSelector) == 0 && len(target.PodFieldSelector) == 0 && target.PodGroupName == "" {
+				if !target.PodSelectorSupported {
 					return fmt.Errorf("unsupported kind: %s", target.Object.GetKind())
 				}
 			}
@@ -200,20 +200,22 @@ func (o *PodOptions) Complete(clientGetter clientgetter.ClientGetter) error {
 
 // podForTarget is one --for match and the pod query derived from it.
 type podForTarget struct {
-	Object           *unstructured.Unstructured
-	PodLabelSelector string
-	PodFieldSelector string
-	PodGroupName     string
+	Object               *unstructured.Unstructured
+	PodLabelSelector     string
+	PodFieldSelector     string
+	PodGroupName         string
+	PodSelectorSupported bool
 }
 
 func (o *PodOptions) podTargetFor(obj *unstructured.Unstructured) (podForTarget, error) {
-	labelSelector, err := o.getPodLabelSelector(obj)
+	labelSelector, supported, err := o.getPodLabelSelector(obj)
 	if err != nil {
 		return podForTarget{}, err
 	}
 	target := podForTarget{
-		Object:           obj,
-		PodLabelSelector: labelSelector,
+		Object:               obj,
+		PodLabelSelector:     labelSelector,
+		PodSelectorSupported: supported,
 	}
 	o.completePodSelectors(&target)
 	return target, nil
@@ -224,6 +226,7 @@ func (o *PodOptions) completePodSelectors(target *podForTarget) {
 	if o.ForGVK != corev1.SchemeGroupVersion.WithKind("Pod") {
 		return
 	}
+	target.PodSelectorSupported = true
 	target.PodLabelSelector = ""
 
 	// Use PodGroupNameFromMeta, not GetPodGroupName: kueuectl's feature gates are
@@ -271,28 +274,30 @@ func (o *PodOptions) getForObjectInfos(clientGetter clientgetter.ClientGetter) (
 	return infos, nil
 }
 
-// getPodLabelSelector returns the podLabels used as a standard selector for jobs
-func (o *PodOptions) getPodLabelSelector(obj *unstructured.Unstructured) (string, error) {
+// getPodLabelSelector returns the podLabels used as a standard selector for jobs.
+// supported is true when the --for kind can list pods, even if the selector is
+// empty because the job has not created its pods yet.
+func (o *PodOptions) getPodLabelSelector(obj *unstructured.Unstructured) (string, bool, error) {
 	cbs, ok := o.IntegrationManager.GetIntegrationByGVK(o.ForGVK)
 	if !ok {
-		return "", nil
+		return "", false, nil
 	}
 
 	if cbs.NewJob == nil {
-		return "", nil
+		return "", false, nil
 	}
 	genericJob := cbs.NewJob()
 
 	jobWithPodLabelSelector, ok := genericJob.(jobframework.JobWithPodLabelSelector)
 	if !ok {
-		return "", nil
+		return "", false, nil
 	}
 
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), genericJob.Object()); err != nil {
-		return "", fmt.Errorf("failed to convert unstructured object: %w", err)
+		return "", false, fmt.Errorf("failed to convert unstructured object: %w", err)
 	}
 
-	return jobWithPodLabelSelector.PodLabelSelector(), nil
+	return jobWithPodLabelSelector.PodLabelSelector(), true, nil
 }
 
 // joinSelectors joins non-empty selector requirements with commas.
@@ -449,6 +454,10 @@ func (o *PodOptions) getPodsInfos(clientGetter clientgetter.ClientGetter) ([]*re
 }
 
 func (o *PodOptions) getPodsInfosForTarget(clientGetter clientgetter.ClientGetter, target podForTarget) ([]*resource.Info, error) {
+	if len(target.PodLabelSelector) == 0 && len(target.PodFieldSelector) == 0 && target.PodGroupName == "" {
+		return nil, nil
+	}
+
 	namespace := target.Object.GetNamespace()
 	if namespace == "" {
 		namespace = o.Namespace
