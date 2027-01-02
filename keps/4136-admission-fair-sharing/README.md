@@ -174,6 +174,17 @@ the half life decay time - after what time the current shared usage will decay t
 
 A = 1 - 0.5 ^ (sampling/half_life_decay)
 
+Kueue samples a LocalQueue's usage once per `usageSamplingInterval`, timed from that LocalQueue's
+previous sample, at either [accounting anchor](#accounting-anchor). Settling an
+[entry penalty](#entry-penalty) decays the usage history up to the settlement but does not restart
+the interval. If it did, a LocalQueue settling penalties faster than `usageSamplingInterval` would
+keep postponing its next sample. Until the burst paused, its published `consumedResources` and the
+`kueue_local_queue_admission_fair_sharing_usage` metric would stay stale, and its pending Workloads
+could stay in a stale order, because once no entry penalty is pending the queue order is only
+rebuilt at each sample.
+The interval only decides when usage is sampled, not which Workloads count, so settlement and
+sampling still share one anchor.
+
 * Configuration will sit in FairSharing struct in Kueue config. There will be the following modifications:
 
   - usageHalfLifeDecayTime - half life decay time of usage, as described above.
@@ -255,16 +266,6 @@ quota reservation while sampling stayed at admission, a Workload waiting on its 
 could keep holding quota while its accounted usage decayed, and a tenant able to lengthen its own
 checks, with a slow ProvisioningRequest for instance, could keep its usage understated.
 Over-counting a tenant's own usage is self-correcting; under-counting is not.
-
-**Sampling keeps its own interval.** At either anchor, Kueue samples a LocalQueue's usage once per
-`usageSamplingInterval`, timed from that LocalQueue's previous sample. Settling an entry penalty
-decays the usage history up to the settlement but does not restart the interval. If it did, a
-LocalQueue settling penalties faster than `usageSamplingInterval` would keep postponing its next
-sample. Until the burst paused, its published `consumedResources` and the
-`kueue_local_queue_admission_fair_sharing_usage` metric would stay stale, and its pending Workloads
-would not be reordered, because the queue order is rebuilt from the usage history at each sample.
-The interval only decides when usage is sampled, not which Workloads count, so settlement and
-sampling still share one anchor.
 
 **Repeated reservations are charged repeatedly.** The anchor prices reservations rather than one
 lifetime of a Workload. A Workload that loses quota before admission and later reserves again
