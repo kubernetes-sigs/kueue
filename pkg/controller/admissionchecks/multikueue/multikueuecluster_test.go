@@ -44,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/client-go/util/flowcontrol"
@@ -3580,5 +3581,60 @@ func TestReconnectResync(t *testing.T) {
 	if diff := cmp.Diff(wantIncEnqueued, gotIncEnqueued, cmp.AllowUnexported(enqueued{}),
 		cmpopts.SortSlices(func(a, b enqueued) bool { return a.name < b.name })); diff != "" {
 		t.Errorf("unexpected enqueued workloads for Incremental dispatcher (-want/+got):\n%s", diff)
+	}
+}
+
+type recordingCacheClient struct {
+	SelectivelyCachingClient
+	lqHandler toolscache.ResourceEventHandler
+}
+
+func (c *recordingCacheClient) AddCacheEventHandler(ctx context.Context, obj client.Object, h toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
+	if _, ok := obj.(*kueue.LocalQueue); ok {
+		c.lqHandler = h
+	}
+	return nil, nil
+}
+
+func TestStartQueueWatchersLocalQueueUpdate(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	managerLQ := utiltestingapi.MakeLocalQueue("lq1", metav1.NamespaceDefault).ClusterQueue("cq-manager").Obj()
+	localClient := getClientBuilder(ctx).WithObjects(managerLQ).Build()
+	recClient := &recordingCacheClient{}
+	cqUpdateCh := make(chan event.TypedGenericEvent[kueue.ClusterQueueReference], 10)
+	rc := &remoteClient{
+		localClient: localClient,
+		client:      recClient,
+		cqUpdateCh:  cqUpdateCh,
+	}
+
+	if err := rc.startQueueWatchers(ctx); err != nil {
+		t.Fatalf("startQueueWatchers() unexpected error: %v", err)
+	}
+	if recClient.lqHandler == nil {
+		t.Fatal("expected LocalQueue handler to be registered")
+	}
+
+	oldLQ := utiltestingapi.MakeLocalQueue("lq1", metav1.NamespaceDefault).ClusterQueue("cq1").Obj()
+	oldLQ.UID = "uid-1"
+	sameBindingLQ := utiltestingapi.MakeLocalQueue("lq1", metav1.NamespaceDefault).
+		ClusterQueue("cq1").
+		StopPolicy(kueue.Hold).
+		Generation(2).
+		Obj()
+	sameBindingLQ.UID = "uid-same"
+	recClient.lqHandler.OnUpdate(oldLQ, sameBindingLQ)
+	if len(cqUpdateCh) != 0 {
+		t.Fatalf("expected 0 notifications for unchanged binding, got %d", len(cqUpdateCh))
+	}
+
+	replacedLQ := utiltestingapi.MakeLocalQueue("lq1", metav1.NamespaceDefault).ClusterQueue("cq2").Obj()
+	replacedLQ.UID = "uid-2"
+	recClient.lqHandler.OnUpdate(oldLQ, replacedLQ)
+	if len(cqUpdateCh) != 1 {
+		t.Fatalf("expected 1 notification for replaced binding, got %d", len(cqUpdateCh))
+	}
+	if got := (<-cqUpdateCh).Object; got != "cq-manager" {
+		t.Errorf("got ClusterQueueReference %q, want %q", got, "cq-manager")
 	}
 }

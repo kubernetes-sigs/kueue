@@ -601,7 +601,8 @@ func (r *Reconciler) clusterQueueHandler() handler.EventHandler {
 	return newEventHandler(r.queueEventsForManagerCQ, generationChanged)
 }
 
-// localQueueHandler ignores Update events, because Spec.ClusterQueue is immutable on LocalQueues.
+// localQueueHandler queues Update events only when Spec.ClusterQueue changes
+// (for example, when client-go delivers a delete and recreation as one update).
 func (r *Reconciler) localQueueHandler() handler.EventHandler {
 	enqueue := func(ctx context.Context, obj client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 		if lq, ok := obj.(*kueue.LocalQueue); ok && lq != nil && lq.Spec.ClusterQueue != "" {
@@ -611,6 +612,17 @@ func (r *Reconciler) localQueueHandler() handler.EventHandler {
 	return handler.Funcs{
 		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			enqueue(ctx, e.Object, q)
+		},
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			oldLQ, isOldLQ := e.ObjectOld.(*kueue.LocalQueue)
+			newLQ, isNewLQ := e.ObjectNew.(*kueue.LocalQueue)
+			if !isOldLQ || !isNewLQ || oldLQ == nil || newLQ == nil {
+				return
+			}
+			if oldLQ.Spec.ClusterQueue != newLQ.Spec.ClusterQueue {
+				enqueue(ctx, oldLQ, q)
+				enqueue(ctx, newLQ, q)
+			}
 		},
 		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			enqueue(ctx, e.Object, q)

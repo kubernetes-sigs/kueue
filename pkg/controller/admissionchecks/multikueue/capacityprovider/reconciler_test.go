@@ -1767,6 +1767,30 @@ func TestReconcilerEventHandlers(t *testing.T) {
 			},
 			wantReconcile: false,
 		},
+		"LocalQueue Update (ClusterQueue changed from watched)": {
+			handler: func(mockQ *mockQueue) {
+				newLQ := utiltestingapi.MakeLocalQueue("lq1", testNamespace).
+					ClusterQueue("cq2").
+					Obj()
+				newLQ.UID = "uid-new"
+				r.localQueueHandler().Update(ctx, event.UpdateEvent{ObjectOld: lq, ObjectNew: newLQ}, mockQ)
+			},
+			wantReconcile: true,
+		},
+		"LocalQueue Update (ClusterQueue changed to watched)": {
+			handler: func(mockQ *mockQueue) {
+				oldLQ := utiltestingapi.MakeLocalQueue("lq1", testNamespace).
+					ClusterQueue("cq2").
+					Obj()
+				oldLQ.UID = "uid-old"
+				newLQ := utiltestingapi.MakeLocalQueue("lq1", testNamespace).
+					ClusterQueue("cq1").
+					Obj()
+				newLQ.UID = "uid-new"
+				r.localQueueHandler().Update(ctx, event.UpdateEvent{ObjectOld: oldLQ, ObjectNew: newLQ}, mockQ)
+			},
+			wantReconcile: true,
+		},
 		"LocalQueue Create (no ClusterQueue)": {
 			handler: func(mockQ *mockQueue) {
 				r.localQueueHandler().Create(ctx, event.CreateEvent{Object: utiltestingapi.MakeLocalQueue("lq3", testNamespace).Obj()}, mockQ)
