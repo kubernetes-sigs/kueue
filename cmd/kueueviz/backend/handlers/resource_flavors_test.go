@@ -269,14 +269,15 @@ func TestFetchResourceFlavorDetailsSpec(t *testing.T) {
 	withSpec := makeResourceFlavor("spot", map[string]string{"capacity": "spot"})
 	withSpec.Spec.NodeTaints = []corev1.Taint{{Key: "spot", Value: "true", Effect: corev1.TaintEffectNoSchedule}}
 	withSpec.Spec.Tolerations = []corev1.Toleration{{Key: "spot", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}}
+	withSpec.Spec.TopologyName = new(kueue.TopologyReference("rack-topology"))
 
 	tests := map[string]struct {
 		flavor *kueue.ResourceFlavor
 	}{
-		"node labels, taints and tolerations are set": {
+		"node labels, taints, tolerations and topology are set": {
 			flavor: withSpec,
 		},
-		"node labels, taints and tolerations are unset": {
+		"node labels, taints, tolerations and topology are unset": {
 			flavor: makeResourceFlavor("spot", nil),
 		},
 	}
@@ -291,9 +292,10 @@ func TestFetchResourceFlavorDetailsSpec(t *testing.T) {
 
 			// The ResourceFlavor detail page reads these keys from details.
 			want := map[string]any{
-				"nodeLabels":  tc.flavor.Spec.NodeLabels,
-				"nodeTaints":  tc.flavor.Spec.NodeTaints,
-				"tolerations": tc.flavor.Spec.Tolerations,
+				"nodeLabels":   tc.flavor.Spec.NodeLabels,
+				"nodeTaints":   tc.flavor.Spec.NodeTaints,
+				"tolerations":  tc.flavor.Spec.Tolerations,
+				"topologyName": tc.flavor.Spec.TopologyName,
 			}
 			if diff := cmp.Diff(want, got["details"]); diff != "" {
 				t.Errorf("unexpected details (-want,+got):\n%s", diff)

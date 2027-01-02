@@ -53,6 +53,16 @@ describe("parseWebSocketMessage", () => {
     expect(result).toEqual({ data: workload, error: null });
   });
 
+  it("preserves large string weightedShare values without precision loss", () => {
+    const result = parseWebSocketMessage(
+      '{"status":{"fairSharing":{"weightedShare":"9223372036854775807"}}}'
+    );
+    expect(result).toEqual({
+      data: { status: { fairSharing: { weightedShare: "9223372036854775807" } } },
+      error: null,
+    });
+  });
+
   it("returns error for plain text", () => {
     const result = parseWebSocketMessage("hello world");
     expect(result.data).toBeNull();

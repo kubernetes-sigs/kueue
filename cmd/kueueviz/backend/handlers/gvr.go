@@ -117,6 +117,24 @@ func NodesGVK() schema.GroupVersionKind {
 	}
 }
 
+// TopologiesGVK returns the GroupVersionKind for Topologies
+func TopologiesGVK() schema.GroupVersionKind {
+	return schema.GroupVersionKind{
+		Group:   "kueue.x-k8s.io",
+		Version: "v1beta2",
+		Kind:    "Topology",
+	}
+}
+
+// AdmissionChecksGVK returns the GroupVersionKind for AdmissionChecks
+func AdmissionChecksGVK() schema.GroupVersionKind {
+	return schema.GroupVersionKind{
+		Group:   "kueue.x-k8s.io",
+		Version: "v1beta2",
+		Kind:    "AdmissionCheck",
+	}
+}
+
 // GVR helper functions for dynamic client operations
 
 // ClusterQueuesGVR defines the GroupVersionResource for ClusterQueues
@@ -166,6 +184,24 @@ func ResourceFlavorsGVR() schema.GroupVersionResource {
 		Resource: "resourceflavors",
 	}
 	return resourceFlavorsGVR
+}
+
+// TopologiesGVR defines the GroupVersionResource for Topologies
+func TopologiesGVR() schema.GroupVersionResource {
+	return schema.GroupVersionResource{
+		Group:    "kueue.x-k8s.io",
+		Version:  "v1beta2",
+		Resource: "topologies",
+	}
+}
+
+// AdmissionChecksGVR defines the GroupVersionResource for AdmissionChecks
+func AdmissionChecksGVR() schema.GroupVersionResource {
+	return schema.GroupVersionResource{
+		Group:    "kueue.x-k8s.io",
+		Version:  "v1beta2",
+		Resource: "admissionchecks",
+	}
 }
 
 // EventsGVR defines the GroupVersionResource for Events

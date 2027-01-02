@@ -156,9 +156,10 @@ func (h *Handlers) fetchResourceFlavorDetails(ctx context.Context, flavorName st
 
 	// Keys match the fields the ResourceFlavor detail page reads.
 	details := map[string]any{
-		"nodeLabels":  flavor.Spec.NodeLabels,
-		"nodeTaints":  flavor.Spec.NodeTaints,
-		"tolerations": flavor.Spec.Tolerations,
+		"nodeLabels":   flavor.Spec.NodeLabels,
+		"nodeTaints":   flavor.Spec.NodeTaints,
+		"tolerations":  flavor.Spec.Tolerations,
+		"topologyName": flavor.Spec.TopologyName,
 	}
 
 	omittedPanels := []string{}

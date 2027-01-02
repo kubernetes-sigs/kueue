@@ -17,6 +17,8 @@ limitations under the License.
 import { Route, BrowserRouter as Router, Routes } from "react-router-dom";
 import { AuthProvider, RequireAuth } from "./context/AuthContext";
 import Navbar from "./components/Navbar";
+import AdmissionCheckDetail from "./pages/AdmissionCheckDetail";
+import AdmissionChecks from "./pages/AdmissionChecks";
 import ClusterQueueDetail from "./pages/ClusterQueueDetail";
 import ClusterQueues from "./pages/ClusterQueues";
 import CohortDetail from "./pages/CohortDetail";
@@ -27,6 +29,8 @@ import LocalQueues from "./pages/LocalQueues";
 import Login from "./pages/Login";
 import ResourceFlavorDetail from "./pages/ResourceFlavorDetail";
 import ResourceFlavors from "./pages/ResourceFlavors";
+import Topologies from "./pages/Topologies";
+import TopologyDetail from "./pages/TopologyDetail";
 import WorkloadDetail from "./pages/WorkloadDetail";
 import Workloads from "./pages/Workloads";
 
@@ -85,6 +89,22 @@ const App = () => {
               </RequireAuth>
             }
           />
+          <Route
+            path="/topologies"
+            element={
+              <RequireAuth>
+                <Topologies />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/admission-checks"
+            element={
+              <RequireAuth>
+                <AdmissionChecks />
+              </RequireAuth>
+            }
+          />
 
           <Route
             path="/workload/:namespace/:workloadName"
@@ -123,6 +143,22 @@ const App = () => {
             element={
               <RequireAuth>
                 <CohortDetail />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/topology/:topologyName"
+            element={
+              <RequireAuth>
+                <TopologyDetail />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/admission-check/:admissionCheckName"
+            element={
+              <RequireAuth>
+                <AdmissionCheckDetail />
               </RequireAuth>
             }
           />

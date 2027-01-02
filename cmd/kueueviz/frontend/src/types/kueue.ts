@@ -40,3 +40,84 @@ export type Workload = {
   spec?: WorkloadSpec;
   status?: WorkloadStatus;
 };
+
+export type TopologyLevel = {
+  nodeLabel: string;
+};
+
+export type TopologySpec = {
+  levels?: TopologyLevel[];
+};
+
+export type Topology = {
+  name: string;
+  spec?: TopologySpec;
+};
+
+export type TopologyResourceFlavor = {
+  name: string;
+  nodeLabels?: Record<string, string>;
+};
+
+export type TopologyDetail = Topology & {
+  flavors?: TopologyResourceFlavor[];
+  omittedPanels?: string[];
+};
+
+export type AdmissionCheckParametersReference = {
+  apiGroup?: string;
+  kind?: string;
+  name?: string;
+};
+
+export type AdmissionCheckSpec = {
+  controllerName?: string;
+  parameters?: AdmissionCheckParametersReference;
+};
+
+export type AdmissionCheckStatus = {
+  conditions?: Condition[];
+};
+
+export type AdmissionCheck = {
+  name: string;
+  spec?: AdmissionCheckSpec;
+  status?: AdmissionCheckStatus;
+};
+
+export type AdmissionCheckClusterQueue = {
+  name: string;
+  onFlavors?: string[];
+};
+
+export type AdmissionCheckDetail = AdmissionCheck & {
+  clusterQueues?: AdmissionCheckClusterQueue[];
+  omittedPanels?: string[];
+};
+
+export type TopologyAssignmentSliceLevelIndividualValues = {
+  prefix?: string;
+  suffix?: string;
+  roots?: string[];
+};
+
+export type TopologyAssignmentSliceLevelValues = {
+  universal?: string;
+  individual?: TopologyAssignmentSliceLevelIndividualValues;
+};
+
+export type TopologyAssignmentSlicePodCounts = {
+  universal?: number;
+  individual?: number[];
+};
+
+export type TopologyAssignmentSlice = {
+  domainCount?: number;
+  valuesPerLevel?: TopologyAssignmentSliceLevelValues[];
+  podCounts?: TopologyAssignmentSlicePodCounts;
+};
+
+export type TopologyAssignment = {
+  levels?: string[];
+  slices?: TopologyAssignmentSlice[];
+};

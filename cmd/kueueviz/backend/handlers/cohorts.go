@@ -212,7 +212,7 @@ func (h *Handlers) fetchCohortDetails(ctx context.Context, cohortName string, id
 						"pendingWorkloads":   item.Status.PendingWorkloads,
 						"flavorsUsage":       convertFlavorsUsage(item.Status.FlavorsUsage),
 						"flavorsReservation": convertFlavorsUsage(item.Status.FlavorsReservation),
-						"fairSharing":        item.Status.FairSharing,
+						"fairSharing":        convertFairSharingStatus(item.Status.FairSharing),
 					},
 				})
 			}

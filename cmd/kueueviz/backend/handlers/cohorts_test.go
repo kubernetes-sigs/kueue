@@ -18,7 +18,9 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -335,5 +337,40 @@ func TestFetchCohortDetailsImplicitCohortListsOnce(t *testing.T) {
 	// A ClusterQueue references the Cohort, so no Cohort list is needed.
 	if cqLists != 1 || cohortLists != 0 || authCalls != 1 {
 		t.Errorf("ClusterQueue lists = %d, Cohort lists = %d, authorization checks = %d, want 1, 0, 1", cqLists, cohortLists, authCalls)
+	}
+}
+
+func TestFetchCohortDetailsFairSharingPrecision(t *testing.T) {
+	cohort := makeCohort("team", "")
+	cq := makeClusterQueue("cq-a", "team")
+	cq.Status.FairSharing = &kueue.FairSharingStatus{WeightedShare: math.MaxInt64}
+
+	h := New(newFakeClient(t, nil, cohort, cq), nil, nil)
+	got, err := h.fetchCohortDetails(t.Context(), "team", middleware.Identity{Username: "alice"})
+	if err != nil {
+		t.Fatalf("fetchCohortDetails() error = %v", err)
+	}
+
+	cqs := got["clusterQueues"].([]map[string]any)
+	if len(cqs) != 1 {
+		t.Fatalf("got %d clusterQueues, want 1", len(cqs))
+	}
+	wantFS := map[string]any{"weightedShare": "9223372036854775807"}
+	if diff := cmp.Diff(wantFS, cqs[0]["status"].(map[string]any)["fairSharing"]); diff != "" {
+		t.Errorf("status.fairSharing mismatch (-want,+got):\n%s", diff)
+	}
+
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal result: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	decodedCQs := decoded["clusterQueues"].([]any)
+	decodedFS := decodedCQs[0].(map[string]any)["status"].(map[string]any)["fairSharing"].(map[string]any)
+	if gotShare, ok := decodedFS["weightedShare"].(string); !ok || gotShare != "9223372036854775807" {
+		t.Errorf("JSON weightedShare = %#v (%T), want string %q", decodedFS["weightedShare"], decodedFS["weightedShare"], "9223372036854775807")
 	}
 }
