@@ -838,6 +838,9 @@ func (c *Controller) syncCheckStates(
 			existingCondition := admissioncheck.FindAdmissionCheck(wlPatch.Status.AdmissionChecks, checkState.Name)
 			if message, changed := stateChangeMessage(existingCondition, &checkState); changed {
 				recorderMessages = append(recorderMessages, message)
+				// checkState is a copy of the old state, and SetAdmissionCheckState keeps a
+				// non-zero transition time.
+				checkState.LastTransitionTime = metav1.NewTime(c.clock.Now())
 			}
 			workloadpatching.SetAdmissionCheckState(&wlPatch.Status.AdmissionChecks, checkState, c.clock)
 		}
