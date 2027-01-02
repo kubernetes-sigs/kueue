@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -473,6 +474,70 @@ func TestValidateUpdate(t *testing.T) {
 			}
 			if diff := cmp.Diff(admission.Warnings(nil), warnings); diff != "" {
 				t.Errorf("ValidateUpdate() warnings mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
+	managedNamespace := utiltesting.MakeNamespaceWrapper("managed").
+		Label("kueue.x-k8s.io/managed-namespace", "true").
+		Obj()
+	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged")
+	selector := labels.SelectorFromSet(map[string]string{"kueue.x-k8s.io/managed-namespace": "true"})
+	// Kueue requires a managed RayService to disable zero-downtime upgrades
+	// unless it is an elastic job, checked on create only. It also allows
+	// in-tree autoscaling only as an elastic job.
+	testCases := map[string]struct {
+		oldJob  *rayv1.RayService
+		job     *rayv1.RayService
+		wantErr error
+	}{
+		"create in a managed namespace is validated": {
+			job: testingrayservice.MakeService("rayservice", "managed").EnableInTreeAutoscaling().Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "rayClusterConfig", "enableInTreeAutoscaling"), nil, ""),
+				field.Forbidden(upgradeStrategyPath, ""),
+			}.ToAggregate(),
+		},
+		"create without a queue name outside managedJobsNamespaceSelector is not validated": {
+			job: testingrayservice.MakeService("rayservice", "unmanaged").EnableInTreeAutoscaling().Obj(),
+		},
+		"update in a managed namespace is validated": {
+			oldJob: testingrayservice.MakeService("rayservice", "managed").EnableInTreeAutoscaling().Obj(),
+			job:    testingrayservice.MakeService("rayservice", "managed").EnableInTreeAutoscaling().Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "rayClusterConfig", "enableInTreeAutoscaling"), nil, ""),
+			}.ToAggregate(),
+		},
+		// A managed running job cannot change its maximum execution time. Only
+		// ValidateUpdate checks this, so the case also covers its own guard.
+		"update without a queue name outside managedJobsNamespaceSelector is not validated": {
+			oldJob: testingrayservice.MakeService("rayservice", "unmanaged").Suspend(false).EnableInTreeAutoscaling().Obj(),
+			job: testingrayservice.MakeService("rayservice", "unmanaged").Suspend(false).EnableInTreeAutoscaling().
+				Label(constants.MaxExecTimeSecondsLabel, "10").Obj(),
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cli := utiltesting.NewClientBuilder().WithObjects(managedNamespace, unmanagedNamespace).Build()
+			cqCache := schdcache.New(cli)
+			wh := &RayServiceWebhook{
+				client:                       cli,
+				manageJobsWithoutQueueName:   true,
+				managedJobsNamespaceSelector: selector,
+				queues:                       qcache.NewManagerForUnitTests(cli, cqCache),
+				cache:                        cqCache,
+			}
+			var err error
+			if tc.oldJob == nil {
+				_, err = wh.ValidateCreate(ctx, tc.job)
+			} else {
+				_, err = wh.ValidateUpdate(ctx, tc.oldJob, tc.job)
+			}
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("Unexpected validation error (-want,+got):\n%s", diff)
 			}
 		})
 	}

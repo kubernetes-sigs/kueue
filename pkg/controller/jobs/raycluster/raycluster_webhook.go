@@ -143,7 +143,11 @@ func (w *RayClusterWebhook) validateCreate(ctx context.Context, job *rayv1.RayCl
 	var allErrors field.ErrorList
 	kueueJob := (*RayCluster)(job)
 
-	if w.manageJobsWithoutQueueName || jobframework.QueueName(kueueJob) != "" {
+	validate, err := jobframework.ShouldValidateRayOrSparkJob(ctx, w.client, kueueJob, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
+	if err != nil {
+		return nil, err
+	}
+	if validate {
 		spec := &job.Spec
 		specPath := field.NewPath("spec")
 
@@ -234,7 +238,11 @@ func (w *RayClusterWebhook) validateTopologyRequest(ctx context.Context, rayJob 
 func (w *RayClusterWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *rayv1.RayCluster) (admission.Warnings, error) {
 	oldJob := fromObject(oldObj)
 	newJob := fromObject(newObj)
-	if !jobframework.ShouldValidateRayOrSparkJobOnUpdate(oldJob, newJob, w.manageJobsWithoutQueueName) {
+	validate, err := jobframework.ShouldValidateRayOrSparkJobOnUpdate(ctx, w.client, oldJob, newJob, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
+	if err != nil {
+		return nil, err
+	}
+	if !validate {
 		return nil, nil
 	}
 	log := ctrl.LoggerFrom(ctx).WithName("raycluster-webhook")

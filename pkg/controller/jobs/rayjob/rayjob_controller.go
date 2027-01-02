@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -322,6 +323,11 @@ func getSubmitterTemplate(rayJob *RayJob) *corev1.PodTemplateSpec {
 func (j *RayJob) addSubmitterPodSet(podSets []kueue.PodSet) ([]kueue.PodSet, error) {
 	if j.Spec.SubmissionMode != rayv1.K8sJobMode {
 		return podSets, nil
+	}
+
+	// The default submitter template uses the image of the first head container.
+	if j.Spec.SubmitterPodTemplate == nil && len(j.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.Containers) == 0 {
+		return nil, field.Required(headGroupSpecsPath.Child("template", "spec", "containers"), "must have at least one container")
 	}
 
 	submitterJobPodSet := kueue.PodSet{

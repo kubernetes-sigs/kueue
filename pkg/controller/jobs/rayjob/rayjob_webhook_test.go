@@ -22,10 +22,12 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	corev1 "k8s.io/api/core/v1"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -182,6 +184,24 @@ func TestValidateCreate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Required(field.NewPath("spec", "rayClusterSpec", "headGroupSpec", "template", "spec", "containers"), "must have at least one container"),
 			}.ToAggregate(),
+		},
+		"invalid unmanaged - head pod has no containers": {
+			job: testingrayutil.MakeJob("job", "ns").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithHeadGroupSpec(rayv1.HeadGroupSpec{}).
+				Obj(),
+			wantErr: field.Required(field.NewPath("spec", "rayClusterSpec", "headGroupSpec", "template", "spec", "containers"), "must have at least one container"),
+		},
+		"unmanaged - head pod has no containers and a submitter template is set": {
+			job: testingrayutil.MakeJob("job", "ns").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithHeadGroupSpec(rayv1.HeadGroupSpec{}).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "submitter"}},
+					},
+				}).
+				Obj(),
 		},
 		"invalid unmanaged - local queue default": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
@@ -1012,6 +1032,67 @@ func TestValidateUpdate(t *testing.T) {
 			}
 			if diff := cmp.Diff(admission.Warnings(nil), warnings); diff != "" {
 				t.Errorf("ValidateUpdate() warnings mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
+	managedNamespace := utiltesting.MakeNamespaceWrapper("managed").
+		Label("kueue.x-k8s.io/managed-namespace", "true").
+		Obj()
+	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged")
+	selector := labels.SelectorFromSet(map[string]string{"kueue.x-k8s.io/managed-namespace": "true"})
+	// Kueue requires a managed RayJob to delete its cluster after finishing.
+	testCases := map[string]struct {
+		oldJob  *rayv1.RayJob
+		job     *rayv1.RayJob
+		wantErr error
+	}{
+		"create in a managed namespace is validated": {
+			job: testingrayutil.MakeJob("job", "managed").ShutdownAfterJobFinishes(false).Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), nil, ""),
+			}.ToAggregate(),
+		},
+		"create without a queue name outside managedJobsNamespaceSelector is not validated": {
+			job: testingrayutil.MakeJob("job", "unmanaged").ShutdownAfterJobFinishes(false).Obj(),
+		},
+		"update in a managed namespace is validated": {
+			oldJob: testingrayutil.MakeJob("job", "managed").ShutdownAfterJobFinishes(false).Obj(),
+			job:    testingrayutil.MakeJob("job", "managed").ShutdownAfterJobFinishes(false).Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), nil, ""),
+			}.ToAggregate(),
+		},
+		// A managed running job cannot change its maximum execution time. Only
+		// ValidateUpdate checks this, so the case also covers its own guard.
+		"update without a queue name outside managedJobsNamespaceSelector is not validated": {
+			oldJob: testingrayutil.MakeJob("job", "unmanaged").Suspend(false).ShutdownAfterJobFinishes(false).Obj(),
+			job: testingrayutil.MakeJob("job", "unmanaged").Suspend(false).ShutdownAfterJobFinishes(false).
+				Label(constants.MaxExecTimeSecondsLabel, "10").Obj(),
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cli := utiltesting.NewClientBuilder().WithObjects(managedNamespace, unmanagedNamespace).Build()
+			cqCache := schdcache.New(cli)
+			wh := &RayJobWebhook{
+				client:                       cli,
+				manageJobsWithoutQueueName:   true,
+				managedJobsNamespaceSelector: selector,
+				queues:                       qcache.NewManagerForUnitTests(cli, cqCache),
+				cache:                        cqCache,
+			}
+			var err error
+			if tc.oldJob == nil {
+				_, err = wh.ValidateCreate(ctx, tc.job)
+			} else {
+				_, err = wh.ValidateUpdate(ctx, tc.oldJob, tc.job)
+			}
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("Unexpected validation error (-want,+got):\n%s", diff)
 			}
 		})
 	}
