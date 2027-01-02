@@ -2088,13 +2088,19 @@ and each PodSet's charges are tracked separately in `resourceUsage`.
    - If no matched device has the capacity dimension or can satisfy the
      request, the workload is marked inadmissible
 8. For `count > 1`, multiplies per-device charge by count using saturating
-   arithmetic (capped at `MaxInt64` rather than wrapping)
+   arithmetic (capped at `MaxInt64` rather than wrapping).
 
 The rounded charge (not the raw request) appears in
 `status.admission.podSetAssignments[].resourceUsage`, preserving the quantity format
 from the rounded value. Rounding prevents under-charging: the kube-scheduler rounds
 requests per `RequestPolicy` before allocating, so Kueue must apply the same rounding
 to keep quota charges aligned with actual device consumption.
+
+Workload requests then go through `AmountFromQuantity`, which keeps whole units
+for every resource except cpu. A `200m` capacity request is still charged `1`
+per Pod, so Kueue can charge more than the devices consume even when
+`DRAFractionalCapacityRange` is on. Charging a fractional policy in its own
+units is tracked in [#21772](https://github.com/kubernetes-sigs/kueue/issues/21772).
 
 Inadmissibility rules follow the same pattern as partitionable devices: insufficient
 matched devices, unavailable ResourceSlice data, and incomplete pools (latest generation,
