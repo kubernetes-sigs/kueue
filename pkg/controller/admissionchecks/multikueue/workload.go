@@ -2103,6 +2103,16 @@ func hasOversizedRemoteGrant(local, remote *kueue.Workload) bool {
 	return false
 }
 
+func targetPartialGrantCount(local *kueue.Workload, localPSA *kueue.PodSetAssignment, remoteCount int32) int32 {
+	targetCount := remoteCount
+	if localPSA.PartialPreemption != nil && localPSA.PartialPreemption.RetainedCount != nil {
+		if floor, ok := workload.PreemptionMinRetainedCount(local, localPSA.Name); ok && targetCount < floor {
+			targetCount = floor
+		}
+	}
+	return targetCount
+}
+
 func needsPartialGrantReconciliation(local, remote *kueue.Workload) bool {
 	if !isElasticPartialScaleUpWorkload(local) || remote == nil || remote.Status.Admission == nil || local.Status.Admission == nil {
 		return false
@@ -2111,10 +2121,12 @@ func needsPartialGrantReconciliation(local, remote *kueue.Workload) bool {
 	localStored := storedPodSetAssignmentCounts(local)
 	remoteStored := storedPodSetAssignmentCounts(remote)
 	for _, remotePSA := range remote.Status.Admission.PodSetAssignments {
-		if findPodSetAssignment(local.Status.Admission.PodSetAssignments, remotePSA.Name) == nil {
+		localPSA := findPodSetAssignment(local.Status.Admission.PodSetAssignments, remotePSA.Name)
+		if localPSA == nil {
 			continue
 		}
-		if remoteStored[remotePSA.Name] < localStored[remotePSA.Name] {
+		targetCount := targetPartialGrantCount(local, localPSA, remoteStored[remotePSA.Name])
+		if targetCount < localStored[remotePSA.Name] {
 			return true
 		}
 	}
@@ -2139,17 +2151,20 @@ func reconcilePartialAdmissionGrants(local, remote *kueue.Workload) {
 			continue
 		}
 		localCount := localStored[remotePSA.Name]
-		remoteCount := remoteStored[remotePSA.Name]
-		if remoteCount >= localCount {
+		targetCount := targetPartialGrantCount(local, localPSA, remoteStored[remotePSA.Name])
+		if targetCount >= localCount {
 			continue
 		}
 		if localCount > 0 && len(localPSA.ResourceUsage) > 0 {
 			res := resources.NewRequestsFromResourceList(localPSA.ResourceUsage)
 			res.Divide(int64(localCount))
-			res.Mul(int64(remoteCount))
+			res.Mul(int64(targetCount))
 			localPSA.ResourceUsage = res.ToResourceList(formatter)
 		}
-		localPSA.Count = new(remoteCount)
+		localPSA.Count = new(targetCount)
+		if localPSA.PartialPreemption != nil && localPSA.PartialPreemption.RetainedCount != nil && *localPSA.PartialPreemption.RetainedCount > targetCount {
+			localPSA.PartialPreemption.RetainedCount = new(targetCount)
+		}
 	}
 }
 

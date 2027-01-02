@@ -1846,12 +1846,14 @@ func TestUpdateRequeuesInadmissibleWorkloads(t *testing.T) {
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
 					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(6).Obj(),
 				).Obj(), now).
+				AdmittedAt(true, now).
 				Obj(),
 			newWl: admitted.Clone().
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
 					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(2).Obj(),
 				).Obj(), now).
+				AdmittedAt(true, now).
 				Obj(),
 			wantRequeued: 1,
 		},

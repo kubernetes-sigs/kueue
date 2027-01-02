@@ -51,6 +51,7 @@ import (
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs"
@@ -4613,6 +4614,56 @@ func TestWlReconcile(t *testing.T) {
 			wantManagersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
 			wantWorker1Workloads: []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
 			wantWorker1Jobs:      []batchv1.Job{worker1SyncedJob},
+		},
+		"partial scale-up lowers partial-preemption retainedCount with reduced grant": {
+			compareAdmission: true,
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+				features.PartialPreemption:                                     true,
+			},
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				func() kueue.Workload {
+					wl := *makeElasticManagerWL(6, 1, 6, "1500m", true).
+						Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+						Obj()
+					wl.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: new(int32(1))}
+					wl.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: new(int32(4))}
+					return wl
+				}(),
+			},
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{
+				func() kueue.Workload {
+					wl := *makeElasticWorkerWL(6, 1, true, 2, "500m").
+						Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+						Obj()
+					wl.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: new(int32(1))}
+					return wl
+				}(),
+			},
+			wantManagersWorkloads: []kueue.Workload{
+				func() kueue.Workload {
+					wl := *makeElasticManagerWL(6, 1, 2, "500m", true).
+						Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+						Obj()
+					wl.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: new(int32(1))}
+					wl.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: new(int32(2))}
+					return wl
+				}(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{
+				func() kueue.Workload {
+					wl := *makeElasticWorkerWL(6, 1, true, 2, "500m").
+						Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+						Obj()
+					wl.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: new(int32(1))}
+					return wl
+				}(),
+			},
+			wantWorker1Jobs: []batchv1.Job{worker1SyncedJob},
 		},
 	}
 
