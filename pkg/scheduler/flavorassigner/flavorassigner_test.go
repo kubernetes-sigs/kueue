@@ -229,6 +229,8 @@ func TestAssignFlavors(t *testing.T) {
 		infoOptions                []workload.InfoOption
 		flavorScanState            *workload.FlavorScanState
 		topologies                 []*kueue.Topology
+		// quotaCheckStrategy defaults to BlockUndeclared when empty.
+		quotaCheckStrategy configapi.QuotaCheckStrategy
 	}{
 		"single flavor, fits": {
 			wlPods: []kueue.PodSet{
@@ -5420,6 +5422,170 @@ func TestAssignFlavors(t *testing.T) {
 				},
 			},
 		},
+		"IgnoreUndeclared, head with only undeclared cpu comes first": {
+			quotaCheckStrategy: configapi.QuotaCheckIgnoreUndeclared,
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj(),
+				*utiltestingapi.MakePodSet("workers", 3).Request("example.com/gpu", "4").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "12").Obj()).
+				Obj(),
+			wantRepMode: Fit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{
+					{
+						Name:     "head",
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+						Count:    1,
+					},
+					{
+						Name:                     "workers",
+						Flavors:                  ResourceAssignment{"example.com/gpu": {Name: "default", Mode: Fit}},
+						Requests:                 corev1.ResourceList{"example.com/gpu": resource.MustParse("12")},
+						Count:                    3,
+						FlavorAssignmentAttempts: []FlavorAssignmentAttempt{{Flavor: "default", Mode: Fit}},
+					},
+				},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "default", Resource: "example.com/gpu"}: resources.NewAmount(12),
+				}}},
+			},
+		},
+		"IgnoreUndeclared, head with only undeclared cpu comes first, workers exceed quota": {
+			quotaCheckStrategy: configapi.QuotaCheckIgnoreUndeclared,
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj(),
+				*utiltestingapi.MakePodSet("workers", 3).Request("example.com/gpu", "4").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "4").Obj()).
+				Obj(),
+			wantRepMode: NoFit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{
+					{
+						Name:     "head",
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+						Count:    1,
+					},
+					{
+						Name:     "workers",
+						Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("12")},
+						Status: *NewStatus(
+							"insufficient quota for example.com/gpu in flavor default, previously considered podsets requests (0) + current podset request (12) > maximum capacity (4)",
+						),
+						Count: 3,
+						FlavorAssignmentAttempts: []FlavorAssignmentAttempt{{
+							Flavor:      "default",
+							Mode:        NoFit,
+							NoFitReason: "ExceedsMaxQuota",
+							Reasons: []string{
+								"insufficient quota for example.com/gpu in flavor default, previously considered podsets requests (0) + current podset request (12) > maximum capacity (4)",
+							},
+						}},
+					},
+				},
+				NoFitReason: "ExceedsMaxQuota",
+			},
+		},
+		"IgnoreUndeclared, head with undeclared cpu and gpu over quota comes first": {
+			quotaCheckStrategy: configapi.QuotaCheckIgnoreUndeclared,
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("head", 1).
+					Request(corev1.ResourceCPU, "1").
+					Request("example.com/gpu", "16").
+					Obj(),
+				*utiltestingapi.MakePodSet("workers", 3).Request("example.com/gpu", "4").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "12").Obj()).
+				Obj(),
+			wantRepMode: NoFit,
+			// The assignment stops at the head, so there is no entry for the workers.
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name: "head",
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("1"),
+						"example.com/gpu":  resource.MustParse("16"),
+					},
+					Status: *NewStatus(
+						"insufficient quota for example.com/gpu in flavor default, previously considered podsets requests (0) + current podset request (16) > maximum capacity (12)",
+					),
+					Count: 1,
+					FlavorAssignmentAttempts: []FlavorAssignmentAttempt{{
+						Flavor:      "default",
+						Mode:        NoFit,
+						NoFitReason: "ExceedsMaxQuota",
+						Reasons: []string{
+							"insufficient quota for example.com/gpu in flavor default, previously considered podsets requests (0) + current podset request (16) > maximum capacity (12)",
+						},
+					}},
+				}},
+				NoFitReason: "ExceedsMaxQuota",
+			},
+		},
+		"IgnoreUndeclared, head with only undeclared cpu comes last": {
+			quotaCheckStrategy: configapi.QuotaCheckIgnoreUndeclared,
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("workers", 3).Request("example.com/gpu", "4").Obj(),
+				*utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "12").Obj()).
+				Obj(),
+			wantRepMode: Fit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{
+					{
+						Name:                     "workers",
+						Flavors:                  ResourceAssignment{"example.com/gpu": {Name: "default", Mode: Fit}},
+						Requests:                 corev1.ResourceList{"example.com/gpu": resource.MustParse("12")},
+						Count:                    3,
+						FlavorAssignmentAttempts: []FlavorAssignmentAttempt{{Flavor: "default", Mode: Fit}},
+					},
+					{
+						Name:     "head",
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+						Count:    1,
+					},
+				},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "default", Resource: "example.com/gpu"}: resources.NewAmount(12),
+				}}},
+			},
+		},
+		"BlockUndeclared, head with only a zero-quantity undeclared resource comes first": {
+			quotaCheckStrategy: configapi.QuotaCheckBlockUndeclared,
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("head", 1).Request("example.com/other", "0").Obj(),
+				*utiltestingapi.MakePodSet("workers", 3).Request("example.com/gpu", "4").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "12").Obj()).
+				Obj(),
+			wantRepMode: Fit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{
+					{
+						Name:     "head",
+						Requests: corev1.ResourceList{"example.com/other": resource.MustParse("0")},
+						Count:    1,
+					},
+					{
+						Name:                     "workers",
+						Flavors:                  ResourceAssignment{"example.com/gpu": {Name: "default", Mode: Fit}},
+						Requests:                 corev1.ResourceList{"example.com/gpu": resource.MustParse("12")},
+						Count:                    3,
+						FlavorAssignmentAttempts: []FlavorAssignmentAttempt{{Flavor: "default", Mode: Fit}},
+					},
+				},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "default", Resource: "example.com/gpu"}: resources.NewAmount(12),
+				}}},
+			},
+		},
 	}
 	for name, tc := range cases {
 		for _, unadmittedWorkloadsObservabilityEnabled := range []bool{false, true} {
@@ -5489,6 +5655,10 @@ func TestAssignFlavors(t *testing.T) {
 					secondaryClusterQueue.AddUsage(workload.Usage{Quota: workload.ResourceUsage{Assigned: tc.secondaryClusterQueueUsage}})
 				}
 
+				quotaCheckStrategy := tc.quotaCheckStrategy
+				if quotaCheckStrategy == "" {
+					quotaCheckStrategy = configapi.QuotaCheckBlockUndeclared
+				}
 				flvAssigner := New(
 					wlInfo,
 					clusterQueue,
@@ -5496,7 +5666,7 @@ func TestAssignFlavors(t *testing.T) {
 					tc.enableFairSharing,
 					&testOracle{simulationResult: tc.simulationResult},
 					tc.preemptWorkloadSlice,
-					configapi.QuotaCheckBlockUndeclared,
+					quotaCheckStrategy,
 					resources.NewResourceFormatter(),
 					0,
 				)
@@ -7837,6 +8007,8 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 		wantPodSetFlavors map[kueue.PodSetReference]ResourceAssignment
 		wantPodSets       []kueue.PodSetReference
 		wantCounts        map[kueue.PodSetReference]int32
+		// quotaCheckStrategy defaults to BlockUndeclared when empty.
+		quotaCheckStrategy configapi.QuotaCheckStrategy
 	}{
 		"leader without a managed request infers the group's TAS flavor": {
 			wlPods: []kueue.PodSet{
@@ -7864,6 +8036,73 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
 				"leader": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
 				"worker": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
+			},
+		},
+		"leader with only a zero-quantity undeclared request infers the group's TAS flavor": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("leader", 1).
+					Request("example.com/gpu-b", "0").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					PodSetGroup("group1").
+					Obj(),
+				*utiltestingapi.MakePodSet("worker", 1).
+					Request("example.com/gpu-a", "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					PodSetGroup("group1").
+					Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("tas-a").
+						Resource("example.com/gpu-a", "4").
+						Obj(),
+				).Obj(),
+			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
+				"leader": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
+				"worker": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
+			},
+		},
+		"IgnoreUndeclared, leader with only an undeclared request infers the group's TAS flavor": {
+			quotaCheckStrategy: configapi.QuotaCheckIgnoreUndeclared,
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("leader", 1).
+					Request("example.com/gpu-b", "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					PodSetGroup("group1").
+					Obj(),
+				*utiltestingapi.MakePodSet("worker", 1).
+					Request("example.com/gpu-a", "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					PodSetGroup("group1").
+					Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("tas-a").
+						Resource("example.com/gpu-a", "4").
+						Obj(),
+				).Obj(),
+			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
+				"leader": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
+				"worker": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
+			},
+		},
+		"second pass: a PodSet keeps its flavor when the ClusterQueue no longer declares its resource": {
+			quotaCheckStrategy: configapi.QuotaCheckIgnoreUndeclared,
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).Obj(),
+			},
+			admission: utiltestingapi.MakeAdmission("test-clusterqueue").PodSets(
+				utiltestingapi.MakePodSetAssignment("main").Count(1).Assignment(corev1.ResourceCPU, "tas-a", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+			).Obj(),
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("tas-a").Resource("example.com/gpu-a", "4").Obj(),
+				).Obj(),
+			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
+				"main": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
 			},
 		},
 		"leader without a group is rejected (ClusterQueue-wide fallback is not supported)": {
@@ -8226,7 +8465,11 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 				t.Fatalf("Failed to create CQ snapshot")
 			}
 
-			assigner := New(wlInfo, cq, resourceFlavors, false, &testOracle{}, nil, configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0)
+			quotaCheckStrategy := tc.quotaCheckStrategy
+			if quotaCheckStrategy == "" {
+				quotaCheckStrategy = configapi.QuotaCheckBlockUndeclared
+			}
+			assigner := New(wlInfo, cq, resourceFlavors, false, &testOracle{}, nil, quotaCheckStrategy, resources.NewResourceFormatter(), 0)
 			assignment := assigner.AssignFlavors(ctx, log, tc.counts)
 
 			gotFlavors := map[kueue.PodSetReference]ResourceAssignment{}
