@@ -77,10 +77,7 @@ type PodOptions struct {
 	UserSpecifiedForObject string
 	ForName                string
 	ForGVK                 schema.GroupVersionKind
-	ForObject              *unstructured.Unstructured
-	PodLabelSelector       string
-	PodFieldSelector       string
-	PodGroupName           string
+	ForTargets             []podForTarget
 	IntegrationManager     *jobframework.IntegrationManager
 
 	Clientset k8s.Interface
@@ -113,11 +110,13 @@ func NewPodCmd(clientGetter clientgetter.ClientGetter, streams genericiooptions.
 			if err != nil {
 				return err
 			}
-			if o.ForObject == nil {
+			if len(o.ForTargets) == 0 {
 				return nil
 			}
-			if len(o.PodLabelSelector) == 0 && len(o.PodFieldSelector) == 0 && o.PodGroupName == "" {
-				return fmt.Errorf("unsupported kind: %s", o.ForObject.GetKind())
+			for _, target := range o.ForTargets {
+				if len(target.PodLabelSelector) == 0 && len(target.PodFieldSelector) == 0 && target.PodGroupName == "" {
+					return fmt.Errorf("unsupported kind: %s", target.Object.GetKind())
+				}
 			}
 			return o.Run(clientGetter)
 		},
@@ -182,36 +181,55 @@ func (o *PodOptions) Complete(clientGetter clientgetter.ClientGetter) error {
 		return nil
 	}
 
-	if err := checkUniqueForObject(infos, o.AllNamespaces); err != nil {
-		return err
-	}
-
-	o.ForObject, err = o.getForObject(infos)
+	objects, err := unstructuredInfos(infos)
 	if err != nil {
 		return err
 	}
 
-	o.PodLabelSelector, err = o.getPodLabelSelector()
-	if err != nil {
-		return err
+	o.ForTargets = make([]podForTarget, 0, len(objects))
+	for _, obj := range objects {
+		target, err := o.podTargetFor(obj)
+		if err != nil {
+			return err
+		}
+		o.ForTargets = append(o.ForTargets, target)
 	}
-
-	o.completePodSelectors()
 
 	return nil
 }
 
+// podForTarget is one --for match and the pod query derived from it.
+type podForTarget struct {
+	Object           *unstructured.Unstructured
+	PodLabelSelector string
+	PodFieldSelector string
+	PodGroupName     string
+}
+
+func (o *PodOptions) podTargetFor(obj *unstructured.Unstructured) (podForTarget, error) {
+	labelSelector, err := o.getPodLabelSelector(obj)
+	if err != nil {
+		return podForTarget{}, err
+	}
+	target := podForTarget{
+		Object:           obj,
+		PodLabelSelector: labelSelector,
+	}
+	o.completePodSelectors(&target)
+	return target, nil
+}
+
 // completePodSelectors adjusts the selectors when --for points to a Pod.
-func (o *PodOptions) completePodSelectors() {
+func (o *PodOptions) completePodSelectors(target *podForTarget) {
 	if o.ForGVK != corev1.SchemeGroupVersion.WithKind("Pod") {
 		return
 	}
-	o.PodLabelSelector = ""
+	target.PodLabelSelector = ""
 
 	// Use PodGroupNameFromMeta, not GetPodGroupName: kueuectl's feature gates are
 	// unrelated to those of the cluster that set the group name.
-	o.PodGroupName = utilpod.PodGroupNameFromMeta(o.ForObject.GetAnnotations(), o.ForObject.GetLabels())
-	if o.PodGroupName != "" {
+	target.PodGroupName = utilpod.PodGroupNameFromMeta(target.Object.GetAnnotations(), target.Object.GetLabels())
+	if target.PodGroupName != "" {
 		// Group members may store the name in either the label or the annotation, and the
 		// API server can only select on labels. List the pods without a group selector and
 		// filter them client-side.
@@ -220,7 +238,7 @@ func (o *PodOptions) completePodSelectors() {
 
 	// A Pod without a group name has no label shared with other members,
 	// so a label selector cannot find it. Select it by name instead.
-	o.PodFieldSelector = fmt.Sprintf("metadata.namespace=%s,metadata.name=%s", o.ForObject.GetNamespace(), o.ForObject.GetName())
+	target.PodFieldSelector = fmt.Sprintf("metadata.namespace=%s,metadata.name=%s", target.Object.GetNamespace(), target.Object.GetName())
 }
 
 // getForObjectInfos builds and executes a dynamic client query for a resource specified in --for
@@ -253,17 +271,8 @@ func (o *PodOptions) getForObjectInfos(clientGetter clientgetter.ClientGetter) (
 	return infos, nil
 }
 
-func (o *PodOptions) getForObject(infos []*resource.Info) (*unstructured.Unstructured, error) {
-	job, ok := infos[0].Object.(*unstructured.Unstructured)
-	if !ok {
-		return nil, fmt.Errorf("unexpected type %T", infos[0].Object)
-	}
-
-	return job, nil
-}
-
 // getPodLabelSelector returns the podLabels used as a standard selector for jobs
-func (o *PodOptions) getPodLabelSelector() (string, error) {
+func (o *PodOptions) getPodLabelSelector(obj *unstructured.Unstructured) (string, error) {
 	cbs, ok := o.IntegrationManager.GetIntegrationByGVK(o.ForGVK)
 	if !ok {
 		return "", nil
@@ -279,7 +288,7 @@ func (o *PodOptions) getPodLabelSelector() (string, error) {
 		return "", nil
 	}
 
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(o.ForObject.UnstructuredContent(), genericJob.Object()); err != nil {
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), genericJob.Object()); err != nil {
 		return "", fmt.Errorf("failed to convert unstructured object: %w", err)
 	}
 
@@ -346,34 +355,36 @@ func (o *PodOptions) Run(clientGetter clientgetter.ClientGetter) error {
 }
 
 func (o *PodOptions) warnPodGroupScan() {
-	if o.PodGroupName == "" {
-		return
-	}
+	for _, target := range o.ForTargets {
+		if target.PodGroupName == "" {
+			continue
+		}
 
-	scanScope := fmt.Sprintf("namespace %q", o.ForObject.GetNamespace())
+		scanScope := fmt.Sprintf("namespace %q", target.Object.GetNamespace())
 
-	selectors := make([]string, 0, 2)
-	if o.LabelSelector != "" {
-		selectors = append(selectors, fmt.Sprintf("label selector %q", o.LabelSelector))
-	}
-	if o.FieldSelector != "" {
-		selectors = append(selectors, fmt.Sprintf("field selector %q", o.FieldSelector))
-	}
+		selectors := make([]string, 0, 2)
+		if o.LabelSelector != "" {
+			selectors = append(selectors, fmt.Sprintf("label selector %q", o.LabelSelector))
+		}
+		if o.FieldSelector != "" {
+			selectors = append(selectors, fmt.Sprintf("field selector %q", o.FieldSelector))
+		}
 
-	scope := fmt.Sprintf("all Pods in %s", scanScope)
-	if len(selectors) > 0 {
-		scope = fmt.Sprintf("Pods matching %s in %s", strings.Join(selectors, " and "), scanScope)
-	}
+		scope := fmt.Sprintf("all Pods in %s", scanScope)
+		if len(selectors) > 0 {
+			scope = fmt.Sprintf("Pods matching %s in %s", strings.Join(selectors, " and "), scanScope)
+		}
 
-	message := fmt.Sprintf(
-		"Warning: listing %s and filtering them client-side to find the members of Pod group %q, because members may store the group name in a label or an annotation.",
-		scope,
-		o.PodGroupName,
-	)
-	if len(selectors) == 0 {
-		message += " Use --selector to narrow the list when the group Pods share a label."
+		message := fmt.Sprintf(
+			"Warning: listing %s and filtering them client-side to find the members of Pod group %q, because members may store the group name in a label or an annotation.",
+			scope,
+			target.PodGroupName,
+		)
+		if len(selectors) == 0 {
+			message += " Use --selector to narrow the list when the group Pods share a label."
+		}
+		fmt.Fprintln(o.ErrOut, message)
 	}
-	fmt.Fprintln(o.ErrOut, message)
 }
 
 func (o *PodOptions) shouldPrintPodList() bool {
@@ -422,22 +433,31 @@ func (o *PodOptions) ToPrinter() (printers.ResourcePrinterFunc, error) {
 	return printer.PrintObj, nil
 }
 
-// getPodsInfos gets the pods raw infos directly from the API server
+// getPodsInfos gets the pods for every --for match. Each match is queried in
+// its own namespace with its own selector, so -A lists pods for every owner
+// instead of mixing name-based selectors across namespaces.
 func (o *PodOptions) getPodsInfos(clientGetter clientgetter.ClientGetter) ([]*resource.Info, error) {
-	namespace := o.Namespace
-	allNamespaces := o.AllNamespaces
-	if o.PodGroupName != "" {
-		// A Pod group is scoped to the namespace of the Pod selected by --for.
-		namespace = o.ForObject.GetNamespace()
-		allNamespaces = false
-	} else if allNamespaces {
-		namespace = ""
+	var all []*resource.Info
+	for _, target := range o.ForTargets {
+		infos, err := o.getPodsInfosForTarget(clientGetter, target)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, infos...)
+	}
+	return all, nil
+}
+
+func (o *PodOptions) getPodsInfosForTarget(clientGetter clientgetter.ClientGetter, target podForTarget) ([]*resource.Info, error) {
+	namespace := target.Object.GetNamespace()
+	if namespace == "" {
+		namespace = o.Namespace
 	}
 
 	r := clientGetter.NewResourceBuilder().Unstructured().
-		NamespaceParam(namespace).DefaultNamespace().AllNamespaces(allNamespaces).
-		FieldSelectorParam(joinSelectors(o.FieldSelector, o.PodFieldSelector)).
-		LabelSelectorParam(joinSelectors(o.LabelSelector, o.PodLabelSelector)).
+		NamespaceParam(namespace).DefaultNamespace().AllNamespaces(false).
+		FieldSelectorParam(joinSelectors(o.FieldSelector, target.PodFieldSelector)).
+		LabelSelectorParam(joinSelectors(o.LabelSelector, target.PodLabelSelector)).
 		ResourceTypeOrNameArgs(true, "pods").
 		ContinueOnError().
 		RequestChunksOf(o.Limit).
@@ -455,8 +475,8 @@ func (o *PodOptions) getPodsInfos(clientGetter clientgetter.ClientGetter) ([]*re
 		return nil, err
 	}
 
-	if o.PodGroupName != "" {
-		return filterPodsByGroup(infos, o.PodGroupName)
+	if target.PodGroupName != "" {
+		return filterPodsByGroup(infos, target.PodGroupName)
 	}
 
 	return infos, nil

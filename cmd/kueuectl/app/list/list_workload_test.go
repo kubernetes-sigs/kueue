@@ -1658,8 +1658,37 @@ wl1                          lq1          cq1            PENDING                
 			},
 			wantOutErr: fmt.Sprintf("No resources found in %s namespace.\n", metav1.NamespaceDefault),
 		},
-		"should fail when --for matches multiple Jobs across all namespaces": {
+		"should list workloads for every --for match across all namespaces": {
 			args: []string{"--for", "job.batch/train", "-A"},
+			apiResourceLists: []*metav1.APIResourceList{
+				{
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
+					APIResources: []metav1.APIResource{
+						{
+							SingularName: "job",
+							Kind:         "Job",
+						},
+					},
+				},
+			},
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("wl-a", "team-a").
+					Label(constants.JobUIDLabel, "uid-a").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "train", "uid-a").
+					Queue("lq-a").
+					Active(true).
+					Admission(utiltestingapi.MakeAdmission("cq-a").Obj()).
+					Creation(testStartTime.Add(-2 * time.Hour).Truncate(time.Second)).
+					Obj(),
+				utiltestingapi.MakeWorkload("wl-b", "team-b").
+					Label(constants.JobUIDLabel, "uid-b").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "train", "uid-b").
+					Queue("lq-b").
+					Active(true).
+					Admission(utiltestingapi.MakeAdmission("cq-b").Obj()).
+					Creation(testStartTime.Add(-1 * time.Hour).Truncate(time.Second)).
+					Obj(),
+			},
 			mapperKinds: []schema.GroupVersionKind{
 				batchv1.SchemeGroupVersion.WithKind("Job"),
 			},
@@ -1667,7 +1696,13 @@ wl1                          lq1          cq1            PENDING                
 				testingjob.MakeJob("train", "team-a").UID("uid-a").SetTypeMeta().Obj(),
 				testingjob.MakeJob("train", "team-b").UID("uid-b").SetTypeMeta().Obj(),
 			},
-			wantErr: "multiple resources match --for; use --namespace instead of --all-namespaces: found in namespaces team-a, team-b",
+			wantOut: `NAMESPACE   NAME   JOB TYPE    JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
+team-a      wl-a   job.batch   train      lq-a         cq-a           PENDING                                   120m
+team-b      wl-b   job.batch   train      lq-b         cq-b           PENDING                                   60m
+`,
+			wantListRequests: []listRequest{
+				{LabelSelector: constants.JobUIDLabel + " in (uid-a,uid-b)"},
+			},
 		},
 		"should print not found error": {
 			wantOutErr: fmt.Sprintf("No resources found in %s namespace.\n", metav1.NamespaceDefault),

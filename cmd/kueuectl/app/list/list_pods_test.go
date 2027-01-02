@@ -621,10 +621,22 @@ valid-pod-2   1/1     Running   0          <unknown>
 			wantOutErr: `No resources found.
 `,
 		},
-		"should fail when --for matches multiple Jobs across all namespaces": {
+		"list pods for every --for match across all namespaces": {
 			forObjectListItems: []runtime.Object{
 				testingjob.MakeJob("train", "team-a").UID("uid-a").SetTypeMeta().Obj(),
 				testingjob.MakeJob("train", "team-b").UID("uid-b").SetTypeMeta().Obj(),
+			},
+			pods: []corev1.Pod{
+				*basePod.Clone().
+					Name("train-a").
+					Namespace("team-a").
+					Label(batchv1.JobNameLabel, "train").
+					Obj(),
+				*basePod.Clone().
+					Name("train-b").
+					Namespace("team-b").
+					Label(batchv1.JobNameLabel, "train").
+					Obj(),
 			},
 			mapperGVKs: []schema.GroupVersionKind{
 				{
@@ -637,8 +649,11 @@ valid-pod-2   1/1     Running   0          <unknown>
 					Kind:    "Pod",
 				},
 			},
-			args:    []string{"--for", "job/train", "-A"},
-			wantErr: "multiple resources match --for; use --namespace instead of --all-namespaces: found in namespaces team-a, team-b",
+			args: []string{"--for", "job/train", "-A"},
+			wantOut: `NAMESPACE   NAME      READY   STATUS    RESTARTS   AGE
+team-a      train-a   1/1     Running   0          <unknown>
+team-b      train-b   1/1     Running   0          <unknown>
+`,
 		},
 		"valid pods for batch/job type in all namespaces": {
 			job: &batchv1.Job{
@@ -652,12 +667,12 @@ valid-pod-2   1/1     Running   0          <unknown>
 			pods: []corev1.Pod{
 				*basePod.Clone().
 					Name("valid-pod-1").
-					Namespace("dev-team-a").
+					Namespace(metav1.NamespaceDefault).
 					Label(batchv1.JobNameLabel, "sample-job").
 					Obj(),
 				*basePod.Clone().
 					Name("valid-pod-2").
-					Namespace("dev-team-b").
+					Namespace(metav1.NamespaceDefault).
 					Label(batchv1.JobNameLabel, "sample-job").
 					Obj(),
 			},
@@ -673,9 +688,9 @@ valid-pod-2   1/1     Running   0          <unknown>
 				},
 			},
 			args: []string{"--for", "job/sample-job", "-A"},
-			wantOut: `NAMESPACE    NAME          READY   STATUS    RESTARTS   AGE
-dev-team-a   valid-pod-1   1/1     Running   0          <unknown>
-dev-team-b   valid-pod-2   1/1     Running   0          <unknown>
+			wantOut: `NAMESPACE   NAME          READY   STATUS    RESTARTS   AGE
+default     valid-pod-1   1/1     Running   0          <unknown>
+default     valid-pod-2   1/1     Running   0          <unknown>
 `,
 		},
 		"list pods for kubeflow.org/PyTorchJob type": {
@@ -1121,8 +1136,6 @@ func buildTestRuntimeScheme() (*runtime.Scheme, error) {
 // Table content negotiation that only the list request performs. The query
 // of the pod list request is stored in gotPodsQuery and gotPodsPath.
 func mockRESTClient(codec runtime.Codec, tc podTestCase, gotPodsQuery *url.Values, gotPodsPath *string) (*restfake.RESTClient, error) {
-	podList := &corev1.PodList{Items: tc.pods}
-
 	reqPathPrefix := fmt.Sprintf("/namespaces/%s", metav1.NamespaceDefault)
 	if slices.Contains(tc.args, "-A") || slices.Contains(tc.args, "all-namespaces") {
 		reqPathPrefix = ""
@@ -1187,18 +1200,19 @@ func mockRESTClient(codec runtime.Codec, tc podTestCase, gotPodsQuery *url.Value
 					Header:     getDefaultHeader(),
 					Body:       io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, forObject))),
 				}, nil
-			case request.URL.Path == podListPath:
+			case request.URL.Path == podListPath || strings.HasSuffix(request.URL.Path, "/pods"):
 				*gotPodsQuery = request.URL.Query()
 				*gotPodsPath = request.URL.Path
+				listedPods := podsForRequest(tc.pods, request.URL.Path)
 				var podRespBody io.ReadCloser
 				if strings.Contains(request.Header.Get("Accept"), "as=Table") {
-					if len(podList.Items) == 0 {
+					if len(listedPods) == 0 {
 						podRespBody = emptyTableObjBody(codec)
 					} else {
-						podRespBody = podTableObjBody(codec, podList.Items...)
+						podRespBody = podTableObjBody(codec, listedPods...)
 					}
 				} else {
-					podRespBody = io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, podList)))
+					podRespBody = io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, &corev1.PodList{Items: listedPods})))
 				}
 				return &http.Response{
 					StatusCode: http.StatusOK,
@@ -1213,6 +1227,25 @@ func mockRESTClient(codec runtime.Codec, tc podTestCase, gotPodsQuery *url.Value
 	}
 
 	return mockRestClient, err
+}
+
+func podsForRequest(pods []corev1.Pod, path string) []corev1.Pod {
+	const prefix = "/namespaces/"
+	if !strings.HasPrefix(path, prefix) {
+		return pods
+	}
+	rest := strings.TrimPrefix(path, prefix)
+	ns, _, found := strings.Cut(rest, "/")
+	if !found || ns == "" {
+		return pods
+	}
+	filtered := make([]corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if pod.Namespace == ns {
+			filtered = append(filtered, pod)
+		}
+	}
+	return filtered
 }
 
 func getDefaultHeader() http.Header {

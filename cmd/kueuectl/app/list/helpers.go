@@ -24,6 +24,7 @@ import (
 
 	"github.com/spf13/cobra"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/cli-runtime/pkg/printers"
@@ -43,23 +44,19 @@ var (
 	)
 
 	errMultipleActiveFlags = errors.New("only one active flag can be provided")
-
-	// errAmbiguousForObject is returned when --for TYPE/NAME with --all-namespaces
-	// matches more than one object.
-	errAmbiguousForObject = errors.New("multiple resources match --for; use --namespace instead of --all-namespaces")
 )
 
-// checkUniqueForObject returns errAmbiguousForObject when allNamespaces is set and
-// infos has more than one match for --for TYPE/NAME.
-func checkUniqueForObject(infos []*resource.Info, allNamespaces bool) error {
-	if allNamespaces && len(infos) > 1 {
-		namespaces := make([]string, 0, len(infos))
-		for _, info := range infos {
-			namespaces = append(namespaces, info.Namespace)
+// unstructuredInfos converts --for lookup results to unstructured objects.
+func unstructuredInfos(infos []*resource.Info) ([]*unstructured.Unstructured, error) {
+	objects := make([]*unstructured.Unstructured, 0, len(infos))
+	for _, info := range infos {
+		obj, ok := info.Object.(*unstructured.Unstructured)
+		if !ok {
+			return nil, fmt.Errorf("unexpected type %T", info.Object)
 		}
-		return fmt.Errorf("%w: found in namespaces %s", errAmbiguousForObject, strings.Join(namespaces, ", "))
+		objects = append(objects, obj)
 	}
-	return nil
+	return objects, nil
 }
 
 func listLongDesc(s string) string {
