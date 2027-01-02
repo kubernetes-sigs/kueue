@@ -193,7 +193,10 @@ func (w *WorkloadWrapper) AdmittedAt(a bool, t time.Time) *WorkloadWrapper {
 		Status:             metav1.ConditionTrue,
 		LastTransitionTime: metav1.NewTime(t),
 		Reason:             "ByTest",
-		Message:            fmt.Sprintf("Admitted by ClusterQueue %s", w.Status.Admission.ClusterQueue),
+		Message:            "Admitted by test",
+	}
+	if w.Status.Admission != nil {
+		cond.Message = fmt.Sprintf("Admitted by ClusterQueue %s", w.Status.Admission.ClusterQueue)
 	}
 	if !a {
 		cond.Status = metav1.ConditionFalse

@@ -22,7 +22,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -72,32 +71,7 @@ func TestNewExecutionFilter(t *testing.T) {
 func TestExecutionFilterMatches(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 
-	workloadWithCumulativeExecution := func(duration time.Duration) *kueue.Workload {
-		// Split one second for pastAdmittedTime and the rest to currentExecution
-		currentExecution := max(0, duration-time.Second)
-		pastAdmittedTime := duration - currentExecution
-
-		return utiltestingapi.MakeWorkload("test-workload", "ns").
-			Creation(now.Add(-duration)).
-			PastAdmittedTime(int32(pastAdmittedTime.Seconds())).
-			Condition(metav1.Condition{
-				Type:               kueue.WorkloadAdmitted,
-				Status:             metav1.ConditionTrue,
-				LastTransitionTime: metav1.NewTime(now.Add(-currentExecution)),
-			}).
-			Obj()
-	}
-
-	workloadWithFirstExecution := func(duration time.Duration) *kueue.Workload {
-		return utiltestingapi.MakeWorkload("test-workload", "ns").
-			Creation(now.Add(-duration)).
-			Condition(metav1.Condition{
-				Type:               kueue.WorkloadAdmitted,
-				Status:             metav1.ConditionTrue,
-				LastTransitionTime: metav1.NewTime(now.Add(-duration)),
-			}).
-			Obj()
-	}
+	baseWl := utiltestingapi.MakeWorkload("test-workload", "ns")
 
 	type TestCase struct {
 		candidate   *kueue.Workload
@@ -115,16 +89,16 @@ func TestExecutionFilterMatches(t *testing.T) {
 			preemptor:  utiltestingapi.MakeWorkload("preemptor", "ns").Obj(),
 			testCases: map[string]TestCase{
 				"MinSeconds: Candidate with less cumulative execution duration": {
-					candidate:   workloadWithCumulativeExecution(5 * time.Second),
+					candidate:   baseWl.Clone().Creation(now.Add(-5*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-4*time.Second)).Obj(),
 					wantMatch:   false,
 					wantRetryAt: new(now.Add(5 * time.Second)),
 				},
 				"MinSeconds: Candidate with equal cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(10 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-10*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-9*time.Second)).Obj(),
 					wantMatch: true,
 				},
 				"MinSeconds: Candidate with more cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(15 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-15*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-14*time.Second)).Obj(),
 					wantMatch: true,
 				},
 			},
@@ -134,15 +108,15 @@ func TestExecutionFilterMatches(t *testing.T) {
 			preemptor:  utiltestingapi.MakeWorkload("preemptor", "ns").Obj(),
 			testCases: map[string]TestCase{
 				"MaxSeconds: Candidate with less cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(5 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-5*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-4*time.Second)).Obj(),
 					wantMatch: true,
 				},
 				"MaxSeconds: Candidate with equal cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(10 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-10*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-9*time.Second)).Obj(),
 					wantMatch: true,
 				},
 				"MaxSeconds: Candidate with more cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(15 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-15*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-14*time.Second)).Obj(),
 					wantMatch: false,
 				},
 			},
@@ -152,15 +126,15 @@ func TestExecutionFilterMatches(t *testing.T) {
 			preemptor:  utiltestingapi.MakeWorkload("preemptor", "ns").PastAdmittedTime(10).Obj(),
 			testCases: map[string]TestCase{
 				"Comparison LessThan: Candidate with less cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(5 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-5*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-4*time.Second)).Obj(),
 					wantMatch: true,
 				},
 				"Comparison LessThan: Candidate with equal cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(10 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-10*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-9*time.Second)).Obj(),
 					wantMatch: false,
 				},
 				"Comparison LessThan: Candidate with more cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(15 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-15*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-14*time.Second)).Obj(),
 					wantMatch: false,
 				},
 			},
@@ -170,15 +144,15 @@ func TestExecutionFilterMatches(t *testing.T) {
 			preemptor:  utiltestingapi.MakeWorkload("preemptor", "ns").PastAdmittedTime(10).Obj(),
 			testCases: map[string]TestCase{
 				"Comparison LessThanOrEqual: Candidate with less cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(5 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-5*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-4*time.Second)).Obj(),
 					wantMatch: true,
 				},
 				"Comparison LessThanOrEqual: Candidate with equal cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(10 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-10*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-9*time.Second)).Obj(),
 					wantMatch: true,
 				},
 				"Comparison LessThanOrEqual: Candidate with more cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(15 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-15*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-14*time.Second)).Obj(),
 					wantMatch: false,
 				},
 			},
@@ -188,7 +162,7 @@ func TestExecutionFilterMatches(t *testing.T) {
 			preemptor:  utiltestingapi.MakeWorkload("preemptor", "ns").PastAdmittedTime(10).Obj(),
 			testCases: map[string]TestCase{
 				"Comparison GreaterThan: Candidate with less cumulative execution duration": {
-					candidate:   workloadWithCumulativeExecution(5 * time.Second),
+					candidate:   baseWl.Clone().Creation(now.Add(-5*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-4*time.Second)).Obj(),
 					wantMatch:   false,
 					wantRetryAt: new(now.Add(5*time.Second + time.Millisecond)),
 				},
@@ -201,12 +175,12 @@ func TestExecutionFilterMatches(t *testing.T) {
 					wantRetryAt: new(now.Add(5*time.Second + time.Millisecond)),
 				},
 				"Comparison GreaterThan: Candidate with equal cumulative execution duration": {
-					candidate:   workloadWithCumulativeExecution(10 * time.Second),
+					candidate:   baseWl.Clone().Creation(now.Add(-10*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-9*time.Second)).Obj(),
 					wantMatch:   false,
 					wantRetryAt: new(now.Add(time.Millisecond)),
 				},
 				"Comparison GreaterThan: Candidate with more cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(15 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-15*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-14*time.Second)).Obj(),
 					wantMatch: true,
 				},
 			},
@@ -216,7 +190,7 @@ func TestExecutionFilterMatches(t *testing.T) {
 			preemptor:  utiltestingapi.MakeWorkload("preemptor", "ns").PastAdmittedTime(10).Obj(),
 			testCases: map[string]TestCase{
 				"Comparison GreaterThanOrEqual: Candidate with less cumulative execution duration": {
-					candidate:   workloadWithCumulativeExecution(5 * time.Second),
+					candidate:   baseWl.Clone().Creation(now.Add(-5*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-4*time.Second)).Obj(),
 					wantMatch:   false,
 					wantRetryAt: new(now.Add(5 * time.Second)),
 				},
@@ -229,11 +203,11 @@ func TestExecutionFilterMatches(t *testing.T) {
 					wantRetryAt: new(now.Add(5 * time.Second)),
 				},
 				"Comparison GreaterThanOrEqual: Candidate with equal cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(10 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-10*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-9*time.Second)).Obj(),
 					wantMatch: true,
 				},
 				"Comparison GreaterThanOrEqual: Candidate with more cumulative execution duration": {
-					candidate: workloadWithCumulativeExecution(15 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-15*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-14*time.Second)).Obj(),
 					wantMatch: true,
 				},
 			},
@@ -247,29 +221,29 @@ func TestExecutionFilterMatches(t *testing.T) {
 			preemptor: utiltestingapi.MakeWorkload("preemptor", "ns").PastAdmittedTime(10).Obj(),
 			testCases: map[string]TestCase{
 				"Multiple constraints, all satisfied": {
-					candidate: workloadWithCumulativeExecution(5 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-5*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-4*time.Second)).Obj(),
 					wantMatch: true,
 				},
 				"Multiple constraints, MinSeconds isn't satisfied": {
-					candidate:   workloadWithCumulativeExecution(3 * time.Second),
+					candidate:   baseWl.Clone().Creation(now.Add(-3*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-2*time.Second)).Obj(),
 					wantMatch:   false,
 					wantRetryAt: new(now.Add(2 * time.Second)),
 				},
 				"Multiple constraints, MaxSeconds isn't satisfied": {
-					candidate: workloadWithCumulativeExecution(15 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-15*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-14*time.Second)).Obj(),
 					wantMatch: false,
 				},
 				"Multiple constraints for candidate with first execution, all satisfied": {
-					candidate: workloadWithFirstExecution(5 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-5*time.Second)).AdmittedAt(true, now.Add(-5*time.Second)).Obj(),
 					wantMatch: true,
 				},
 				"Multiple constraints for candidate with first execution, MinSeconds isn't satisfied": {
-					candidate:   workloadWithFirstExecution(3 * time.Second),
+					candidate:   baseWl.Clone().Creation(now.Add(-3*time.Second)).AdmittedAt(true, now.Add(-3*time.Second)).Obj(),
 					wantMatch:   false,
 					wantRetryAt: new(now.Add(2 * time.Second)),
 				},
 				"Multiple constraints for candidate with first execution, MaxSeconds isn't satisfied": {
-					candidate: workloadWithFirstExecution(15 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-15*time.Second)).AdmittedAt(true, now.Add(-15*time.Second)).Obj(),
 					wantMatch: false,
 				},
 			},
@@ -282,7 +256,7 @@ func TestExecutionFilterMatches(t *testing.T) {
 			preemptor: utiltestingapi.MakeWorkload("preemptor", "ns").PastAdmittedTime(5).Obj(),
 			testCases: map[string]TestCase{
 				"Comparison which cannot be satisfied invalidates potential retry from MinSeconds": {
-					candidate: workloadWithCumulativeExecution(7 * time.Second),
+					candidate: baseWl.Clone().Creation(now.Add(-7*time.Second)).PastAdmittedTime(1).AdmittedAt(true, now.Add(-6*time.Second)).Obj(),
 					wantMatch: false,
 				},
 			},
