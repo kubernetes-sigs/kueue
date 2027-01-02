@@ -13,7 +13,11 @@ jobs:
   redreceipt:
     if: >-
       ${{ !github.event.pull_request.draft &&
-      contains(github.event.pull_request.labels.*.name, 'kind/bug') }}
+      contains(github.event.pull_request.labels.*.name, 'kind/bug') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'kind/bug') }}
+    concurrency:
+      group: redreceipt-shadow-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -22,14 +26,33 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Select the Go image
+        id: go-image
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base=$(git merge-base "$BASE_SHA" HEAD)
+          base_go=$(git show "${base}:go.mod" | awk '$1 == "go" {print $2}')
+          head_go=$(awk '$1 == "go" {print $2}' go.mod)
+          # Both test runs use one toolchain that meets both go.mod requirements.
+          release='^[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ ! $base_go =~ $release || ! $head_go =~ $release ]]; then
+            echo 'RedReceipt: inconclusive — expected a Go release version in both go.mod files.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          version=$(printf '%s\n' "$base_go" "$head_go" | LC_ALL=C sort -V | tail -1)
+          echo "image=golang:$version" >> "$GITHUB_OUTPUT"
       # Pilot revision with the Go verdict and Docker fixes exercised on the fork.
       - uses: Joey0v0/kueue/.github/actions/redreceipt@77fddbd4c74385244dadd68ce8a880179f77eeb3
+        if: steps.go-image.outcome == 'success'
         continue-on-error: true
         with:
           base: ${{ github.event.pull_request.base.sha }}
           stack: go
           sandbox: docker
-          image: golang:1.27.0@sha256:4013ae0f9e7994f8535c58c811f8f863fbed38b72e0d51e6592156f758d66146
+          image: ${{ steps.go-image.outputs.image }}
           test-command: >-
             GOTOOLCHAIN=local GOCACHE=/tmp/go-build
             go test -mod=vendor -json -count=1 {test-dirs}
