@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -639,5 +640,210 @@ func TestRefillNotTriggeredBySecondPassAdmission(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantInadmissible, qManager.DumpInadmissible(), cmpDump...); diff != "" {
 		t.Errorf("Unexpected inadmissible workloads (-want,+got):\n%s", diff)
+	}
+}
+
+// TestScheduleForFairSharingRefillTASSpreading checks that a refilled workload
+// respects a Required spreading rule. With the default nodes each block fits
+// every spread workload, so only the rule keeps them apart.
+func TestScheduleForFairSharingRefillTASSpreading(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	eventIgnoreMessage := cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")
+	const spread = `{"workloadLabelSelectors":[{"key":"spread-group","operator":"In","values":["refill"]}],` +
+		`"rules":[{"topologyKey":"cloud.com/topology-block","maxShareAllowingPlacement":"0.5","enforcementMode":"Required"}]}`
+
+	node := testingnode.MakeNode("x1").
+		Label("tas-node", "true").
+		Label("cloud.com/topology-block", "b1").
+		Label(corev1.LabelHostname, "x1").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("4"),
+			corev1.ResourcePods: resource.MustParse("10"),
+		}).
+		Ready()
+	nodes := []corev1.Node{
+		*node.Clone().Obj(),
+		*node.Clone().Name("x2").Label(corev1.LabelHostname, "x2").Obj(),
+		*node.Clone().Name("x3").Label("cloud.com/topology-block", "b2").Label(corev1.LabelHostname, "x3").Obj(),
+		*node.Clone().Name("x4").Label("cloud.com/topology-block", "b2").Label(corev1.LabelHostname, "x4").Obj(),
+	}
+	topologies := []kueue.Topology{*utiltestingapi.MakeTopology("tas-two-level").
+		Levels("cloud.com/topology-block", corev1.LabelHostname).Obj()}
+	resourceFlavors := []kueue.ResourceFlavor{*utiltestingapi.MakeResourceFlavor("tas-default").
+		NodeLabel("tas-node", "true").TopologyName("tas-two-level").Obj()}
+	clusterQueues := []kueue.ClusterQueue{*utiltestingapi.MakeClusterQueue("tas-refill").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "6").Obj()).Obj()}
+	base := utiltestingapi.MakeWorkload("spread-a", "default").
+		Queue("tas-refill-lq").
+		Label("spread-group", "refill").
+		PodSets(*utiltestingapi.MakePodSet("one", 1).
+			RequiredTopologyRequest("cloud.com/topology-block").
+			Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: spread}).
+			Request(corev1.ResourceCPU, "1").
+			Obj())
+	admissionOnX1 := utiltestingapi.MakeAdmission("tas-refill").PodSets(
+		utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").Count(1).
+			TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).Obj()).Obj(),
+	).Obj()
+	admissionOnX3 := utiltestingapi.MakeAdmission("tas-refill").PodSets(
+		utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").Count(1).
+			TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x3"}, 1).Obj()).Obj()).Obj(),
+	).Obj()
+
+	for _, recompute := range []bool{true, false} {
+		t.Run(fmt.Sprintf("recompute:%t", recompute), func(t *testing.T) {
+			runScheduleForTASCases(t,
+				[]kueue.LocalQueue{*utiltestingapi.MakeLocalQueue("tas-refill-lq", "default").ClusterQueue("tas-refill").Obj()}, now,
+				map[string]tasScheduleForTASCase{
+					"the refilled successor is spread away from its predecessor's block": {
+						featureGates: map[featuregate.Feature]bool{
+							features.FairSharingRefill:                           true,
+							features.TASTopologySpreading:                        true,
+							features.TASRecomputeAssignmentWithinSchedulingCycle: recompute,
+						},
+						fairSharing:     &config.FairSharing{},
+						nodes:           nodes,
+						topologies:      topologies,
+						resourceFlavors: resourceFlavors,
+						clusterQueues:   clusterQueues,
+						workloads: []kueue.Workload{
+							*base.Clone().Creation(now.Add(-2 * time.Minute)).Obj(),
+							*base.Clone().Name("spread-b").Creation(now.Add(-time.Minute)).Obj(),
+						},
+						wantNewAssignments: map[workload.Reference]kueue.Admission{
+							"default/spread-a": *admissionOnX1.DeepCopy(),
+							"default/spread-b": *admissionOnX3.DeepCopy(),
+						},
+						wantEvents: []utiltesting.EventRecord{
+							utiltesting.MakeEventRecord("default", "spread-a", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-a", "Admitted", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-b", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-b", "Admitted", corev1.EventTypeNormal).Obj(),
+						},
+						eventCmpOpts: cmp.Options{eventIgnoreMessage, cmpopts.SortSlices(utiltesting.SortEvents)},
+					},
+					// The third may share a block: each block then holds half the group.
+					"a refill chain of three fills both blocks without exceeding the share": {
+						featureGates: map[featuregate.Feature]bool{
+							features.FairSharingRefill:                           true,
+							features.TASTopologySpreading:                        true,
+							features.TASRecomputeAssignmentWithinSchedulingCycle: recompute,
+						},
+						fairSharing:     &config.FairSharing{},
+						nodes:           nodes,
+						topologies:      topologies,
+						resourceFlavors: resourceFlavors,
+						clusterQueues:   clusterQueues,
+						workloads: []kueue.Workload{
+							*base.Clone().Creation(now.Add(-3 * time.Minute)).Obj(),
+							*base.Clone().Name("spread-b").Creation(now.Add(-2 * time.Minute)).Obj(),
+							*base.Clone().Name("spread-c").Creation(now.Add(-time.Minute)).Obj(),
+						},
+						wantNewAssignments: map[workload.Reference]kueue.Admission{
+							"default/spread-a": *admissionOnX1.DeepCopy(),
+							"default/spread-b": *admissionOnX3.DeepCopy(),
+							"default/spread-c": *admissionOnX1.DeepCopy(),
+						},
+						wantEvents: []utiltesting.EventRecord{
+							utiltesting.MakeEventRecord("default", "spread-a", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-a", "Admitted", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-b", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-b", "Admitted", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-c", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-c", "Admitted", corev1.EventTypeNormal).Obj(),
+						},
+						eventCmpOpts: cmp.Options{eventIgnoreMessage, cmpopts.SortSlices(utiltesting.SortEvents)},
+					},
+					// grow is counted and the slice it replaces is not, so b1 holds
+					// half the group and spread-b fits there; b2 has no room left.
+					"a workload slice replacement is counted once": {
+						featureGates: map[featuregate.Feature]bool{
+							features.FairSharingRefill:                           true,
+							features.TASTopologySpreading:                        true,
+							features.TASRecomputeAssignmentWithinSchedulingCycle: recompute,
+							features.ElasticJobsViaWorkloadSlicesWithTAS:         true,
+						},
+						fairSharing: &config.FairSharing{},
+						nodes: []corev1.Node{
+							*node.Clone().Obj(),
+							*node.Clone().Name("x3").Label("cloud.com/topology-block", "b2").Label(corev1.LabelHostname, "x3").
+								StatusAllocatable(corev1.ResourceList{
+									corev1.ResourceCPU:  resource.MustParse("1"),
+									corev1.ResourcePods: resource.MustParse("10"),
+								}).Obj(),
+						},
+						topologies:      topologies,
+						resourceFlavors: resourceFlavors,
+						clusterQueues:   clusterQueues,
+						workloads: []kueue.Workload{
+							*base.Clone().Name("other").Creation(now.Add(-4*time.Minute)).
+								ReserveQuotaAt(admissionOnX3.DeepCopy(), now.Add(-4*time.Minute)).Obj(),
+							*base.Clone().Name("old").Creation(now.Add(-3*time.Minute)).
+								Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+								PodSets(*utiltestingapi.MakePodSet("one", 1).
+									UnconstrainedTopologyRequest().
+									Request(corev1.ResourceCPU, "1").
+									Obj()).
+								ReserveQuotaAt(admissionOnX1.DeepCopy(), now.Add(-3*time.Minute)).Obj(),
+							*base.Clone().Name("grow").Creation(now.Add(-2*time.Minute)).
+								Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+								Annotation(workloadslicing.WorkloadSliceReplacementFor, "default/old").
+								PodSets(*utiltestingapi.MakePodSet("one", 2).
+									UnconstrainedTopologyRequest().
+									Request(corev1.ResourceCPU, "1").
+									Obj()).
+								Obj(),
+							*base.Clone().Name("spread-b").Creation(now.Add(-time.Minute)).Obj(),
+						},
+						wantNewAssignments: map[workload.Reference]kueue.Admission{
+							"default/other": *admissionOnX3.DeepCopy(),
+							"default/old":   *admissionOnX1.DeepCopy(),
+							"default/grow": *utiltestingapi.MakeAdmission("tas-refill").PodSets(
+								utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "2").Count(2).
+									TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+										Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 2).Obj()).Obj()).Obj(),
+							).Obj(),
+							"default/spread-b": *admissionOnX1.DeepCopy(),
+						},
+						wantEvents: []utiltesting.EventRecord{
+							utiltesting.MakeEventRecord("default", "grow", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "grow", "Admitted", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "old", "WorkloadSliceReplaced", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-b", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-b", "Admitted", corev1.EventTypeNormal).Obj(),
+						},
+						eventCmpOpts: cmp.Options{eventIgnoreMessage, cmpopts.SortSlices(utiltesting.SortEvents)},
+					},
+					"gate off: the successor waits for the next cycle": {
+						featureGates: map[featuregate.Feature]bool{
+							features.FairSharingRefill:                           false,
+							features.TASTopologySpreading:                        true,
+							features.TASRecomputeAssignmentWithinSchedulingCycle: recompute,
+						},
+						fairSharing:     &config.FairSharing{},
+						nodes:           nodes,
+						topologies:      topologies,
+						resourceFlavors: resourceFlavors,
+						clusterQueues:   clusterQueues,
+						workloads: []kueue.Workload{
+							*base.Clone().Creation(now.Add(-2 * time.Minute)).Obj(),
+							*base.Clone().Name("spread-b").Creation(now.Add(-time.Minute)).Obj(),
+						},
+						wantNewAssignments: map[workload.Reference]kueue.Admission{
+							"default/spread-a": *admissionOnX1.DeepCopy(),
+						},
+						wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+							"tas-refill": {"default/spread-b"},
+						},
+						wantEvents: []utiltesting.EventRecord{
+							utiltesting.MakeEventRecord("default", "spread-a", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-a", "Admitted", corev1.EventTypeNormal).Obj(),
+						},
+						eventCmpOpts: cmp.Options{eventIgnoreMessage, cmpopts.SortSlices(utiltesting.SortEvents)},
+					},
+				})
+		})
 	}
 }

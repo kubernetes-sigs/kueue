@@ -283,6 +283,146 @@ func TestTopologySpreadCountsExcludesSelf(t *testing.T) {
 	}
 }
 
+// TestTopologySpreadCountsAdmittedThisCycle checks that spreading counts
+// Workloads admitted earlier in the same cycle.
+func TestTopologySpreadCountsAdmittedThisCycle(t *testing.T) {
+	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
+	groupA := utiltestingapi.MakeWorkload("", "ns").
+		Label("app", "main").
+		PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj())
+	n1Placed := groupA.Clone().
+		Admission(utiltestingapi.MakeAdmission("cq").
+			PodSets(
+				utiltestingapi.MakePodSetAssignment("a").
+					Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).
+						Obj()).
+					Obj(),
+			).Obj())
+	n3Placed := groupA.Clone().
+		Admission(utiltestingapi.MakeAdmission("cq").
+			PodSets(
+				utiltestingapi.MakePodSetAssignment("a").
+					Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n3"}, 1).Obj()).
+						Obj()).
+					Obj(),
+			).Obj())
+	cases := map[string]struct {
+		inSnapshot *kueue.Workload
+		// replacedSlice is in Workloads and recorded as the slice admitted
+		// replaces.
+		replacedSlice *kueue.Workload
+		admitted      *kueue.Workload
+		// removedFromSnapshot deletes inSnapshot and replacedSlice from
+		// Workloads after admitted is recorded, as a removal simulation does.
+		removedFromSnapshot bool
+		wantTotal           int32
+		want                map[utiltas.TopologyDomainID]int32
+	}{
+		"admitted earlier in the cycle": {
+			admitted:  n3Placed.Clone().Name("wl-1").Obj(),
+			wantTotal: 1,
+			want:      map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+		},
+		"second pass places a delayed topology request": {
+			inSnapshot: utiltestingapi.MakeWorkload("wl-1", "ns").
+				Label("app", "main").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj()).
+				Admission(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment("a").Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).Obj(),
+				).Obj()).
+				Obj(),
+			admitted:  n3Placed.Clone().Name("wl-1").Obj(),
+			wantTotal: 1,
+			want:      map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+		},
+		"second pass replaces the placement": {
+			inSnapshot: n1Placed.Clone().Name("wl-1").Obj(),
+			admitted:   n3Placed.Clone().Name("wl-1").Obj(),
+			wantTotal:  1,
+			want:       map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+		},
+		"a workload slice replacement is counted instead of the replaced slice": {
+			replacedSlice: n1Placed.Clone().Name("wl-1").Obj(),
+			admitted:      n3Placed.Clone().Name("wl-2").Obj(),
+			wantTotal:     1,
+			want:          map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+		},
+		"a workload slice replacement is still counted when the replaced slice is removed from the snapshot": {
+			replacedSlice:       n1Placed.Clone().Name("wl-1").Obj(),
+			admitted:            n3Placed.Clone().Name("wl-2").Obj(),
+			removedFromSnapshot: true,
+			wantTotal:           1,
+			want:                map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+		},
+		"second pass of a workload slice replacement is counted once": {
+			inSnapshot:    n1Placed.Clone().Name("wl-2").Obj(),
+			replacedSlice: n1Placed.Clone().Name("wl-1").Obj(),
+			admitted:      n3Placed.Clone().Name("wl-2").Obj(),
+			wantTotal:     1,
+			want:          map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+		},
+		"a readmitted Workload removed from the snapshot is not counted": {
+			inSnapshot:          n1Placed.Clone().Name("wl-1").Obj(),
+			admitted:            n3Placed.Clone().Name("wl-1").Obj(),
+			removedFromSnapshot: true,
+			want:                map[utiltas.TopologyDomainID]int32{},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.TASTopologySpreading, true)
+			log := testr.New(t)
+			tasFlavor := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "topology"}, newTopologyTree(levels, []*corev1.Node{
+				readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+				readyTreeNode.Clone().Name("n3").Label(treeTestBlockLabel, "b2").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n3").Obj(),
+			}, 0))
+
+			incomingObj := utiltestingapi.MakeWorkload("incoming", "ns").
+				Label("app", "main").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj()).
+				Obj()
+			incoming := workload.NewInfo(log, incomingObj)
+			incoming.TopologySpreading = map[utiltas.PodSetGroupKey]*utiltas.SpreadingSpec{
+				spreadKeyForGroupName("group-a"): appMainSpreading(t, treeTestBlockLabel, treeTestRackLabel),
+			}
+
+			cq := &ClusterQueueSnapshot{
+				Workloads:  map[workload.Reference]*workload.Info{},
+				TASFlavors: map[kueue.ResourceFlavorReference]*TASFlavorSnapshot{spreadCountsTestFlavor: tasFlavor},
+			}
+			var replacedSlice *workload.Info
+			if tc.inSnapshot != nil {
+				cq.Workloads[workload.Key(tc.inSnapshot)] = workload.NewInfo(log, tc.inSnapshot)
+			}
+			if tc.replacedSlice != nil {
+				replacedSlice = workload.NewInfo(log, tc.replacedSlice)
+				cq.Workloads[workload.Key(tc.replacedSlice)] = replacedSlice
+			}
+			cq.RecordAdmittedThisCycle(tc.admitted, replacedSlice)
+			if tc.removedFromSnapshot {
+				for _, wl := range []*kueue.Workload{tc.inSnapshot, tc.replacedSlice} {
+					if wl != nil {
+						delete(cq.Workloads, workload.Key(wl))
+					}
+				}
+			}
+
+			requests := FlavorTASRequests{{PodSet: &incomingObj.Spec.PodSets[0], PodSetGroupName: new("group-a")}}
+			got := cq.topologySpreadCountsForFlavor(incoming, spreadCountsTestFlavor, requests)
+			want := PodSetGroupNameToTreeCount{
+				spreadKeyForGroupName("group-a"): {Total: tc.wantTotal, ByDomain: tc.want},
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("topologySpreadCountsForFlavor() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestTopologySpreadCountsHostnameLessTopology covers a Topology that does not
 // declare kubernetes.io/hostname. TASNodeFeasibilityForAllLevels injects a
 // virtual hostname leaf into the tree, but buildAssignment publishes the
