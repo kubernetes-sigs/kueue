@@ -154,7 +154,7 @@ func ValidateWorkload(obj, oldObj *kueue.Workload) field.ErrorList {
 	allErrs = append(allErrs, validateReclaimablePods(obj, oldObj, statusPath.Child("reclaimablePods"))...)
 	allErrs = append(allErrs, validateAdmissionChecks(obj, oldObj, statusPath.Child("admissionChecks"))...)
 
-	if features.Enabled(features.AdmissionGatedBy) {
+	if oldObj == nil && features.Enabled(features.AdmissionGatedBy) {
 		allErrs = append(allErrs, webhook.ValidateAdmissionGatedByAnnotationOnCreate(obj)...)
 	}
 
