@@ -185,10 +185,10 @@ github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f h1:KUppIJq7/+SVif2QVs3tOP0zanoHgBEVAwHxUSIzRqU=
 github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f/go.mod h1:qRWi+5nqEBWmkhHvq77mSJWrCKwh8bxhgT7d/eI7P4U=
-github.com/onsi/ginkgo/v2 v2.41.0 h1:yGlzbOLmZEn9M3lxWpwQOkZnji4O/6Qldo8NrCrpmi8=
-github.com/onsi/ginkgo/v2 v2.41.0/go.mod h1:iPDVU2gqT8djuVgG+GquGEsTAuF9ox3MfmsnDGq5gGI=
-github.com/onsi/gomega v1.47.6 h1:UjRBdnP1Fm4Ll6MYIfCSCiCIrtmccLaXOsIJefk/8gU=
-github.com/onsi/gomega v1.47.6/go.mod h1:1AlNjg7LlWHAPZ1sb4dQZajlE80od5Z2gJzxToZVsxk=
+github.com/onsi/ginkgo/v2 v2.41.1 h1:CQ8o/1LVTyrN8IR4ZZs3+vuRZjRIwUoDClSzIsiTyPM=
+github.com/onsi/ginkgo/v2 v2.41.1/go.mod h1:BZCWBtZw35HjZ8vMFBJt39PgJuI5x/iPswEOAml7B8c=
+github.com/onsi/gomega v1.47.7 h1:HjApQ2wH9E41av2yTb0EHern7pXjRtAWPCmp7Psrn7E=
+github.com/onsi/gomega v1.47.7/go.mod h1:4Obpi9NPz1QxHveHaY8+wUxW+5An5lgbxY7TVkGbiMY=
 github.com/open-policy-agent/cert-controller v0.16.0 h1:/w+wAM9dylWGwhPnvfCgepyBLfyz19PIa8YeaThsQDg=
 github.com/open-policy-agent/cert-controller v0.16.0/go.mod h1:w5qBWYbc8HwyHI9VYAZ6YjWOcZtQ39A30I9W4X7pVVk=
 github.com/open-policy-agent/frameworks/constraint v0.0.0-20241101234656-e78c8abd754a h1:gQtOJ50XFyL2Xh3lDD9zP4KQ2PY4mZKQ9hDcWc81Sp8=
