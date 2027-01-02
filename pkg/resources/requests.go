@@ -29,7 +29,8 @@ import (
 // The following resources calculations are inspired on
 // https://github.com/kubernetes/kubernetes/blob/master/pkg/scheduler/framework/types.go
 
-// MapRequests maps ResourceName to flavor to value; for CPU it is tracked in MilliCPU.
+// MapRequests maps ResourceName to flavor to value; each value is held in the
+// unit the resource is accounted in (see AccountingScale), milli for CPU.
 type MapRequests map[corev1.ResourceName]Amount
 
 var OnePodRequest = MapRequests{corev1.ResourcePods: NewAmount(1)}

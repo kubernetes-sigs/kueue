@@ -255,6 +255,11 @@ func runWithOptions(ctx context.Context, args []string, out io.Writer, metricsCe
 			for _, resourceName := range draMapper.CapacityBasedResourceNames() {
 				resourceFormatter.RegisterBinaryFormattedResource(resourceName)
 			}
+			// Capacity-based DRA quota resources carry fractional capacity, so
+			// they are accounted in milli units like CPU. Registering them
+			// here, before any controller runs, keeps the webhook, the
+			// scheduler and the cache on the same accounting unit.
+			resources.SetDRACapacityResources(draMapper.CapacityBasedResourceNames()...)
 		}
 		if features.Enabled(features.KueueDRAExcludeDeviceClasses) && cfg.Resources != nil {
 			draMapper.SetExcludedDeviceClasses(cfg.Resources.ExcludeDeviceClassNames)

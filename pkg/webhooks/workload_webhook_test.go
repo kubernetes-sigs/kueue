@@ -35,6 +35,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -2656,6 +2657,131 @@ func TestValidateWorkloadUpdatePartialPreemptionFloor(t *testing.T) {
 			errList := ValidateWorkloadUpdate(after, before)
 			if diff := cmp.Diff(tc.wantErr, errList, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
 				t.Errorf("unexpected validation errors (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestValidateWorkloadDivisibilityAccountingUnits checks that the admission
+// divisibility validation measures each total in the unit the resource is
+// accounted in: milli for a registered DRA fractional capacity resource,
+// whole units for a device-count resource.
+func TestValidateWorkloadDivisibilityAccountingUnits(t *testing.T) {
+	const fractional = corev1.ResourceName("example.com/fractional-capacity")
+	resources.SetDRACapacityResources(fractional)
+	defer resources.SetDRACapacityResources()
+
+	now := time.Now().Truncate(time.Second)
+	cases := map[string]struct {
+		resource corev1.ResourceName
+		usage    string
+		count    int32
+		wantErr  bool
+	}{
+		"sub-milli total cannot be rounded into a divisible amount": {
+			resource: fractional, usage: "999900u", count: 4, wantErr: true,
+		},
+		"one milli per pod": {
+			resource: fractional, usage: "1", count: 1000,
+		},
+		"CPU non-divisible usage is still refused": {
+			resource: corev1.ResourceCPU, usage: "1", count: 6, wantErr: true,
+		},
+		"fractional total below milli precision per pod is refused": {
+			resource: fractional,
+			usage:    "3501m",
+			count:    4,
+			wantErr:  true,
+		},
+		"fractional total of whole units splits into milli per pod": {
+			resource: fractional,
+			usage:    "3",
+			count:    4,
+			wantErr:  false,
+		},
+		"fractional total of 250m pods is divisible": {
+			resource: fractional,
+			usage:    "1",
+			count:    4,
+			wantErr:  false,
+		},
+		"whole gpu total not divisible by count is refused": {
+			resource: "example.com/gpu",
+			usage:    "7",
+			count:    4,
+			wantErr:  true,
+		},
+		"whole gpu total divisible by count": {
+			resource: "example.com/gpu",
+			usage:    "8",
+			count:    4,
+			wantErr:  false,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			wl := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, int(tc.count)).Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						ResourceUsage(tc.resource, tc.usage).
+						Count(tc.count).
+						Obj()).
+					Obj(), now).
+				Obj()
+			errs := ValidateWorkload(wl, nil)
+			gotErr := false
+			for _, err := range errs {
+				if err.Type == field.ErrorTypeInvalid && err.Field == "status.admission.podSetAssignments[0].resourceUsage["+string(tc.resource)+"]" {
+					gotErr = true
+				}
+			}
+			if gotErr != tc.wantErr || (!tc.wantErr && len(errs) != 0) {
+				t.Errorf("divisibility error for %s total %s over %d pods = %v, want %v (all errors: %v)",
+					tc.resource, tc.usage, tc.count, gotErr, tc.wantErr, errs)
+			}
+		})
+	}
+}
+
+func TestValidateWorkloadLegacyCapacityAdmission(t *testing.T) {
+	const name = corev1.ResourceName("example.com/fractional-capacity")
+	cases := map[string]struct {
+		total string
+		count int32
+	}{
+		"new scale no longer divides evenly": {total: "3501m", count: 4},
+		"sub-milli total":                    {total: "999900u", count: 1},
+	}
+	for label, tc := range cases {
+		t.Run(label, func(t *testing.T) {
+			before := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, int(tc.count)).Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).ResourceUsage(name, tc.total).Count(tc.count).Obj(),
+				).Obj(), time.Now().Truncate(time.Second)).Obj()
+			if errs := ValidateWorkload(before, nil); len(errs) > 0 {
+				t.Fatalf("invalid original object: %v", errs)
+			}
+			resources.SetDRACapacityResources(name)
+			defer resources.SetDRACapacityResources()
+			after := before.DeepCopy()
+			after.Labels = map[string]string{"test": "updated"}
+			if errs := ValidateWorkloadUpdate(after, before); len(errs) > 0 {
+				t.Errorf("metadata-only update refused: %v", errs)
+			}
+			if errs := ValidateWorkload(after, nil); len(errs) == 0 {
+				t.Error("new admission accepted under the new scale")
+			}
+			oldWithoutReservation := before.DeepCopy()
+			oldWithoutReservation.Status.Conditions = nil
+			if errs := ValidateWorkload(after, oldWithoutReservation); len(errs) == 0 {
+				t.Error("new reservation treated as an existing one")
+			}
+			changed := after.DeepCopy()
+			changed.Status.Admission.PodSetAssignments[0].ResourceUsage[name] = resource.MustParse("999901u")
+			if errs := ValidateWorkload(changed, before); len(errs) == 0 {
+				t.Error("changed admission accepted with a sub-milli total")
 			}
 		})
 	}
