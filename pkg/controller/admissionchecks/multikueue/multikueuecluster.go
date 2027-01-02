@@ -993,7 +993,15 @@ func (rc *remoteClient) startQueueWatchers(ctx context.Context) error {
 				rc.queueEventsForLQ(ctx, lq)
 			}
 		},
-		UpdateFunc: nil, // LQ -> CQ bindings are immutable.
+		UpdateFunc: func(oldObj, newObj any) {
+			// Spec.ClusterQueue is immutable, so this only triggers when client-go
+			// coalesces a delete and recreation into a single Update.
+			oldLQ, isOldLQ := oldObj.(*kueue.LocalQueue)
+			newLQ, isNewLQ := newObj.(*kueue.LocalQueue)
+			if isOldLQ && isNewLQ && oldLQ.Spec.ClusterQueue != newLQ.Spec.ClusterQueue {
+				rc.queueEventsForLQ(ctx, newLQ)
+			}
+		},
 		DeleteFunc: func(obj any) {
 			if lq, err := deletedObjectState[*kueue.LocalQueue](obj); err == nil {
 				rc.queueEventsForLQ(ctx, lq)
