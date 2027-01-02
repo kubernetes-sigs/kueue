@@ -881,6 +881,69 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 	})
 
+	ginkgo.It("Should scale up from zero to a different size when the workload is deactivated", func() {
+		ginkgo.By("Creating a StatefulSet with replicas=3")
+		sts := testingstatefulset.MakeStatefulSet("test-sts", ns.Name).
+			Queue("lq").
+			Replicas(3).
+			Request(corev1.ResourceCPU, "100m").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, sts)
+
+		createdSTS := &appsv1.StatefulSet{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), createdSTS)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Waiting for the workload to be admitted")
+		wlKey := types.NamespacedName{
+			Name:      statefulset.GetWorkloadName(createdSTS.UID, createdSTS.Name),
+			Namespace: ns.Name,
+		}
+		wl := &kueue.Workload{}
+		behavioral.ExpectWorkloadsToBeAdmittedByKeys(ctx, k8sClient, wlKey)
+
+		ginkgo.By("Deactivating the workload")
+		behavioral.DeactivateWorkload(ctx, k8sClient, wlKey)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
+			g.Expect(wl.Status.Conditions).Should(utiltesting.HaveConditionStatusFalseAndReason(kueue.WorkloadQuotaReserved, kueue.WorkloadDeactivated))
+		}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Scaling the StatefulSet to zero")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), createdSTS)).Should(gomega.Succeed())
+			createdSTS.Spec.Replicas = new(int32(0))
+			g.Expect(k8sClient.Update(ctx, createdSTS)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Scaling the StatefulSet up to 5")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), createdSTS)).Should(gomega.Succeed())
+			createdSTS.Spec.Replicas = new(int32(5))
+			g.Expect(k8sClient.Update(ctx, createdSTS)).Should(gomega.Succeed())
+		}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Verifying the workload is resized while it stays deactivated")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
+			g.Expect(wl.Spec.Active).Should(gomega.Equal(new(false)))
+			g.Expect(wl.Spec.PodSets[0].Count).Should(gomega.Equal(int32(5)))
+		}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Activating the workload")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
+			wl.Spec.Active = new(true)
+			g.Expect(k8sClient.Update(ctx, wl)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.ExpectWorkloadsToBeAdmittedByKeys(ctx, k8sClient, wlKey)
+
+		ginkgo.By("Verifying the workload is admitted with 5 pods")
+		gomega.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
+		gomega.Expect(wl.Status.Admission.PodSetAssignments[0].Count).Should(gomega.Equal(new(int32(5))))
+	})
+
 	ginkgo.It("Should refresh the topology request when a StatefulSet scales up from zero", ginkgo.Label("feature:tas"), func() {
 		ginkgo.By("Creating a StatefulSet with the original topology request")
 		sts := testingstatefulset.MakeStatefulSet("tas-sts", ns.Name).Queue(lq.Name).Replicas(2).

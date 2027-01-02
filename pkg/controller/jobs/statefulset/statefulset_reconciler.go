@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -120,6 +121,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 				return ctrl.Result{}, nil
 			}
 		}
+	}
+
+	// The Pod controller finishes a Workload whose count is below the group total
+	// count of its Pods as OutOfSync. Raise the count before the Pods join the
+	// group, and leave them out until that succeeds.
+	if sts != nil && shouldRaisePodSetCount(wl, ptr.Deref(sts.Spec.Replicas, 1)) {
+		// A recheck is only requested at zero replicas.
+		if _, err := r.reconcileWorkload(ctx, sts, wl); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.ungatePods(ctx, req, sts, wlName)
 	}
 
 	// Reconciling pods and reconciling the Workload touch different objects, so
@@ -285,6 +297,31 @@ func findWorkload(ctx context.Context, c client.Client, sts *appsv1.StatefulSet)
 	return wlName, nil, nil
 }
 
+// canScaleUpFromZero returns whether a StatefulSet scaled to zero can scale up
+// while keeping its Workload. The Workload must hold no quota reservation and must
+// not be up for admission, so that its pod set counts can still be updated.
+// A deactivated Workload is not put on hold, it qualifies once its quota is released.
+func canScaleUpFromZero(wl *kueue.Workload) bool {
+	if workload.IsOnHold(wl) {
+		return true
+	}
+	return !workload.IsActive(wl) && !workload.IsFinished(wl) && !workload.HasQuotaReservation(wl)
+}
+
+// canSyncPodSetCount returns whether the pod set count of the Workload can follow
+// the replicas of its StatefulSet. spec.podSets is mutable only while the Workload
+// holds no quota reservation.
+func canSyncPodSetCount(wl *kueue.Workload, replicas int32) bool {
+	return replicas > 0 && !workload.IsFinished(wl) && !workload.HasQuotaReservation(wl)
+}
+
+// shouldRaisePodSetCount returns whether the pod set count of an existing Workload
+// has to grow to match the replicas of its StatefulSet.
+func shouldRaisePodSetCount(wl *kueue.Workload, replicas int32) bool {
+	return wl != nil && canSyncPodSetCount(wl, replicas) &&
+		workload.ExtractPodSetCountsFromWorkload(wl)[kueue.DefaultPodSetName] < replicas
+}
+
 func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.StatefulSet, wl *kueue.Workload) (time.Duration, error) {
 	replicas := ptr.Deref(sts.Spec.Replicas, 1)
 	queueName := jobframework.QueueNameForObject(sts)
@@ -336,13 +373,26 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	}
 
 	// Resync the pod set counts before the hold is released, otherwise a scale-up to a
-	// different size is re-admitted with the count captured at creation. A workload on
-	// hold holds no quota reservation, which is what makes spec.podSets mutable here.
-	if shouldClearOnHold {
+	// different size is re-admitted with the count captured at creation. The same applies
+	// to a deactivated workload, even if it is activated again before this reconcile.
+	// A Workload on hold always gets the new count, because it can be admitted once the
+	// hold is released. Otherwise do not lower the count while a Pod has a larger group
+	// total count. The deletion of that Pod triggers a reconcile.
+	if canSyncPodSetCount(wl, replicas) {
 		desiredCounts := workload.PodSetsCounts{kueue.DefaultPodSetName: replicas}
-		if !desiredCounts.EqualTo(workload.ExtractPodSetCountsFromWorkload(wl)) {
-			workload.ApplyPodSetCounts(wl, desiredCounts)
-			shouldUpdate = true
+		currentCounts := workload.ExtractPodSetCountsFromWorkload(wl)
+		if !desiredCounts.EqualTo(currentCounts) {
+			keepCount := false
+			if !shouldClearOnHold && replicas < currentCounts[kueue.DefaultPodSetName] {
+				keepCount, err = r.hasPodWithLargerGroupTotal(ctx, sts, wl.Name, replicas)
+				if err != nil {
+					return 0, err
+				}
+			}
+			if !keepCount {
+				workload.ApplyPodSetCounts(wl, desiredCounts)
+				shouldUpdate = true
+			}
 		}
 	}
 
@@ -419,6 +469,32 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	}
 
 	return 0, nil
+}
+
+// hasPodWithLargerGroupTotal returns whether a Pod in the group of the Workload has
+// a group total count above the replicas. Terminating Pods count too, because the Pod
+// controller can still compare their group total count with the Workload.
+func (r *Reconciler) hasPodWithLargerGroupTotal(ctx context.Context, sts *appsv1.StatefulSet, wlName string, replicas int32) (bool, error) {
+	pods := &corev1.PodList{}
+	if err := r.client.List(ctx, pods, client.InNamespace(sts.Namespace), client.MatchingFields{
+		coreindexer.OwnerReferenceIndexKey(gvk): sts.Name,
+	}); err != nil {
+		return false, err
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		// The index matches the owner name only, so it can return the Pods of a previous
+		// StatefulSet with the same name. They matter only if they share the Workload,
+		// which happens with the legacy Workload name.
+		if utilpod.GetPodGroupName(pod) != wlName {
+			continue
+		}
+		total, err := strconv.Atoi(pod.Annotations[podconstants.GroupTotalCountAnnotation])
+		if err == nil && total > int(replicas) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (r *Reconciler) hasActiveOwnedPods(ctx context.Context, sts *appsv1.StatefulSet, now time.Time) (bool, time.Duration, error) {

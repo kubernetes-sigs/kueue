@@ -82,6 +82,11 @@ Wait for all Pods to terminate and for the StatefulSet's `status.replicas` to re
 If a Workload exists, wait until its `QuotaReserved` condition is `False` with reason `OnHold`.
 Then set `spec.replicas` to `5`.
 
+A deactivated Workload (`spec.active` is `false`) does not get the reason `OnHold`.
+You can scale up once it holds no quota, that is, when its `QuotaReserved` condition is not `True`.
+The Workload stays deactivated. Wait until its `spec.podSets[0].count` matches the new `spec.replicas`,
+then set its `spec.active` to `true` to let Kueue admit the new Pods.
+
 ### d. Updating the Pod template
 
 While Kueue manages a StatefulSet, it rejects changes to the fields of the Pod template
