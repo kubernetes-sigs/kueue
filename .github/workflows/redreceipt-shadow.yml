@@ -1,0 +1,39 @@
+name: RedReceipt shadow
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, ready_for_review]
+    paths:
+      - 'pkg/**/*_test.go'
+
+permissions:
+  contents: read
+
+jobs:
+  redreceipt:
+    if: >-
+      ${{ !github.event.pull_request.draft &&
+      contains(github.event.pull_request.labels.*.name, 'kind/bug') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Draft dependency. Replace this with an agreed RedReceipt revision before merge.
+      - uses: Joey0v0/kueue/.github/actions/redreceipt@77fddbd4c74385244dadd68ce8a880179f77eeb3
+        continue-on-error: true
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          stack: go
+          image: golang:1.27.0@sha256:4013ae0f9e7994f8535c58c811f8f863fbed38b72e0d51e6592156f758d66146
+          setup-command: >-
+            export GOTOOLCHAIN=local GOMODCACHE=/tmp/go-mod GOCACHE=/tmp/go-build
+          test-command: 'go test -json -count=1 {test-dirs}'
+          tests: 'pkg/**/*_test.go'
+          # The container downloads the Go modules needed by the affected packages.
+          network: bridge
+          timeout-seconds: '360'
+          comment: 'false'
