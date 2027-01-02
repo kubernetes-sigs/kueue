@@ -2423,9 +2423,33 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
 			// admission, so successive probes within one scale event get distinct names,
 			// while a retry against an unchanged level reuses the same one.
 			extra = fmt.Sprintf("%s-%d", extra, admitted)
+			// If any stored workload of the job (including a finished slice) already
+			// carries this probe name—for example, when an effective grant is reconciled
+			// downward or partially preempted without a new desired-count revision—
+			// disambiguate with the predecessor's UID so the new probe gets a distinct
+			// name while retries against the same predecessor remain deterministic.
+			candidateName := newWorkloadName(job, extra)
+			if candidateName == prevWl.Name {
+				extra = disambiguateProbeExtra(extra, prevWl)
+			} else {
+				err := c.Get(ctx, types.NamespacedName{Namespace: object.GetNamespace(), Name: candidateName}, &kueue.Workload{})
+				if err == nil {
+					extra = disambiguateProbeExtra(extra, prevWl)
+				} else if !apierrors.IsNotFound(err) {
+					return "", err
+				}
+			}
 		}
 	}
 	return extra, nil
+}
+
+func disambiguateProbeExtra(extra string, prevWl *kueue.Workload) string {
+	disambiguator := string(prevWl.UID)
+	if disambiguator == "" {
+		disambiguator = prevWl.Name
+	}
+	return fmt.Sprintf("%s-%s", extra, disambiguator)
 }
 
 // prepareWorkloadSlice adds necessary workload slice annotations.

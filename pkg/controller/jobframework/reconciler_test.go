@@ -3957,6 +3957,95 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
 				kueue.PodSetReference("workers-spot"):        new(int32(20)),
 			},
 		},
+		"probe disambiguates name when predecessor already carries same scale-up probe name": {
+			job: job,
+			podSets: []kueue.PodSet{
+				{Name: kueue.PodSetReference("head"), Count: 1},
+				{Name: kueue.PodSetReference("workers"), Count: 6},
+			},
+			existingObjects: []client.Object{
+				job,
+				utiltestingapi.MakeWorkload(
+					GenerateWorkloadNameWithExtra(job.GetName(), job.GetUID(), gvk, "0-scale-up-probe-3"),
+					"ns",
+				).
+					UID("prev-probe-uid").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(
+						*utiltestingapi.MakePodSet("head", 1).Obj(),
+						*utiltestingapi.MakePodSet("workers", 6).SetMinimumCount(1).Obj(),
+					).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("cq").PodSets(
+							utiltestingapi.MakePodSetAssignment("head").Count(1).Obj(),
+							utiltestingapi.MakePodSetAssignment("workers").Count(2).Obj(),
+						).Obj(),
+						time.Now(),
+					).
+					ControllerReference(gvk, job.GetName(), string(job.GetUID())).
+					Obj(),
+			},
+			wantCounts: map[kueue.PodSetReference]int32{
+				kueue.PodSetReference("head"):    1,
+				kueue.PodSetReference("workers"): 6,
+			},
+			wantMinCounts: map[kueue.PodSetReference]*int32{
+				kueue.PodSetReference("head"):    nil,
+				kueue.PodSetReference("workers"): new(int32(1)),
+			},
+			wantExtra: new("0-scale-up-probe-3-prev-probe-uid"),
+		},
+		"probe disambiguates name when a finished slice already carries the candidate probe name": {
+			job: job,
+			podSets: []kueue.PodSet{
+				{Name: kueue.PodSetReference("head"), Count: 1},
+				{Name: kueue.PodSetReference("workers"), Count: 6},
+			},
+			existingObjects: []client.Object{
+				job,
+				utiltestingapi.MakeWorkload(
+					GenerateWorkloadNameWithExtra(job.GetName(), job.GetUID(), gvk, "0-scale-up-probe-3"),
+					"ns",
+				).
+					UID("probe-a-uid").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(
+						*utiltestingapi.MakePodSet("head", 1).Obj(),
+						*utiltestingapi.MakePodSet("workers", 6).SetMinimumCount(1).Obj(),
+					).
+					Finished().
+					ControllerReference(gvk, job.GetName(), string(job.GetUID())).
+					Obj(),
+				utiltestingapi.MakeWorkload(
+					GenerateWorkloadNameWithExtra(job.GetName(), job.GetUID(), gvk, "0-scale-up-probe-3-probe-a-uid"),
+					"ns",
+				).
+					UID("probe-b-uid").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(
+						*utiltestingapi.MakePodSet("head", 1).Obj(),
+						*utiltestingapi.MakePodSet("workers", 6).SetMinimumCount(1).Obj(),
+					).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("cq").PodSets(
+							utiltestingapi.MakePodSetAssignment("head").Count(1).Obj(),
+							utiltestingapi.MakePodSetAssignment("workers").Count(2).Obj(),
+						).Obj(),
+						time.Now(),
+					).
+					ControllerReference(gvk, job.GetName(), string(job.GetUID())).
+					Obj(),
+			},
+			wantCounts: map[kueue.PodSetReference]int32{
+				kueue.PodSetReference("head"):    1,
+				kueue.PodSetReference("workers"): 6,
+			},
+			wantMinCounts: map[kueue.PodSetReference]*int32{
+				kueue.PodSetReference("head"):    nil,
+				kueue.PodSetReference("workers"): new(int32(1)),
+			},
+			wantExtra: new("0-scale-up-probe-3-probe-b-uid"),
+		},
 	}
 
 	for name, tc := range cases {

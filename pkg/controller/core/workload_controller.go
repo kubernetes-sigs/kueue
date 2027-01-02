@@ -1914,6 +1914,12 @@ func shouldRequeueInadmissibleWorkloads(
 		return true
 	}
 
+	if features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
+		workload.HasQuotaReservation(objectOld) && workload.HasQuotaReservation(objectNew) &&
+		podSetAssignmentCountShrank(objectOld, objectNew) {
+		return true
+	}
+
 	if workload.PriorityChanged(log, objectOld, objectNew) {
 		return true
 	}
@@ -1926,6 +1932,28 @@ func podPriorityBoostChanged(oldWl, newWl *kueue.Workload) bool {
 		return false
 	}
 	return priority.PriorityBoost(oldWl) != priority.PriorityBoost(newWl)
+}
+
+func podSetAssignmentCountShrank(oldWl, newWl *kueue.Workload) bool {
+	if oldWl.Status.Admission == nil || newWl.Status.Admission == nil {
+		return false
+	}
+	oldSpecCounts := workload.ExtractPodSetCountsFromWorkload(oldWl)
+	oldCounts := make(map[kueue.PodSetReference]int32, len(oldWl.Status.Admission.PodSetAssignments))
+	for _, psa := range oldWl.Status.Admission.PodSetAssignments {
+		oldCounts[psa.Name] = ptr.Deref(psa.Count, oldSpecCounts[psa.Name])
+	}
+	newSpecCounts := workload.ExtractPodSetCountsFromWorkload(newWl)
+	for _, psa := range newWl.Status.Admission.PodSetAssignments {
+		oldCount, ok := oldCounts[psa.Name]
+		if !ok {
+			continue
+		}
+		if ptr.Deref(psa.Count, newSpecCounts[psa.Name]) < oldCount {
+			return true
+		}
+	}
+	return false
 }
 
 func topologyAssignmentShrank(oldWl, newWl *kueue.Workload) bool {

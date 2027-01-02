@@ -51,6 +51,7 @@ import (
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs"
@@ -103,6 +104,57 @@ func TestWlReconcile(t *testing.T) {
 		})
 	baseJobBuilder := testingjob.MakeJob("job1", TestNamespace).Suspend(false)
 	baseJobManagedByKueueBuilder := baseJobBuilder.Clone().ManagedBy(kueue.MultiKueueControllerName)
+	partialScaleUpGates := func(enabled bool) map[featuregate.Feature]bool {
+		return map[featuregate.Feature]bool{
+			features.ElasticJobsViaWorkloadSlices:                          true,
+			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: enabled,
+		}
+	}
+	makeElasticAdmission := func(count int32, cpu string) *kueue.Admission {
+		return utiltestingapi.MakeAdmission("q1").PodSets(
+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Flavor(corev1.ResourceCPU, "default").
+				ResourceUsage(corev1.ResourceCPU, cpu).
+				Count(count).
+				Obj(),
+		).Obj()
+	}
+	makeElasticManagerWL := func(specCount, minCount, granted int32, cpu string, ready bool) *utiltestingapi.WorkloadWrapper {
+		b := baseWorkloadBuilder.Clone().
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, int(specCount)).SetMinimumCount(minCount).Obj()).
+			ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+			ReserveQuotaAt(makeElasticAdmission(granted, cpu), now)
+		if ready {
+			return b.AdmissionCheck(kueue.AdmissionCheckState{
+				Name:    "ac1",
+				State:   kueue.CheckStateReady,
+				Message: `The workload was admitted on "worker1"`,
+			}).ClusterName("worker1")
+		}
+		return b.AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending})
+	}
+	makeElasticWorkerWL := func(specCount, minCount int32, admitted bool, granted int32, cpu string) *utiltestingapi.WorkloadWrapper {
+		b := baseWorkloadBuilder.Clone().
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, int(specCount)).SetMinimumCount(minCount).Obj()).
+			Label(kueue.MultiKueueOriginLabel, defaultOrigin)
+		if !admitted {
+			return b.PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate})
+		}
+		return b.ReserveQuotaAt(makeElasticAdmission(granted, cpu), now).
+			Condition(metav1.Condition{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted"})
+	}
+	worker1SyncedJob := *baseJobBuilder.Clone().
+		PrebuiltWorkloadAnnotation("wl1").
+		Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+		Obj()
+	worker1AdmittedEvent := utiltesting.EventRecord{
+		Key:       client.ObjectKeyFromObject(baseWorkloadBuilder.DeepCopy()),
+		EventType: "Normal",
+		Reason:    "MultiKueue",
+		Message:   `The workload was admitted on "worker1"`,
+	}
 
 	cases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
@@ -146,6 +198,8 @@ func TestWlReconcile(t *testing.T) {
 		// second worker
 		wantWorker2Workloads []kueue.Workload
 		wantWorker2Jobs      []batchv1.Job
+
+		compareAdmission bool
 	}{
 		"deleted regular workload is removed from the cache": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
@@ -4398,6 +4452,219 @@ func TestWlReconcile(t *testing.T) {
 					Obj(),
 			},
 		},
+		"partial scale-up bounds cloned remote workload podset count by manager grant": {
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).NominatedClusterNames("worker1").Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(2, 1, false, 0, "").Obj()},
+		},
+		"partial scale-up keeps bounded remote workload in sync without deleting it": {
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(2, 1, true, 2, "500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", true).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(2, 1, true, 2, "500m").Obj()},
+			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
+			wantEvents:            []utiltesting.EventRecord{worker1AdmittedEvent},
+		},
+		"partial scale-up caps cloned remote workload minCount when manager grant is lower": {
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 4, 2, "500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 4, 2, "500m", false).NominatedClusterNames("worker1").Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(2, 2, false, 0, "").Obj()},
+		},
+		"partial scale-up gate off preserves unclipped cloned remote workload count": {
+			featureGates:          partialScaleUpGates(false),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).NominatedClusterNames("worker1").Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(6, 1, false, 0, "").Obj()},
+		},
+		"partial scale-up reconciles smaller remote grant and scales manager resource usage": {
+			compareAdmission: true,
+			featureGates:     partialScaleUpGates(true),
+			reconcileFor:     "wl1",
+			managersWorkloads: []kueue.Workload{
+				*makeElasticManagerWL(6, 1, 6, "1500m", false).
+					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).
+					Obj(),
+			},
+			managersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{
+				*makeElasticManagerWL(6, 1, 2, "500m", true).
+					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).
+					Obj(),
+			},
+			wantManagersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantWorker1Jobs:      []batchv1.Job{worker1SyncedJob},
+			wantEvents:           []utiltesting.EventRecord{worker1AdmittedEvent},
+		},
+		"partial scale-up recovers already-ready workload with smaller remote grant": {
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 1, 6, "1500m", true).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", true).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
+		},
+		"partial scale-up deactivates oversized remote workload without releasing manager quota": {
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 6, "1500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 1, 2, "500m", false).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{
+				*makeElasticWorkerWL(6, 1, true, 6, "1500m").
+					Condition(metav1.Condition{
+						Type:    kueue.WorkloadDeactivationTarget,
+						Status:  metav1.ConditionTrue,
+						Reason:  kueue.WorkloadEvictedOnManagerCluster,
+						Message: "Remote workload admitted more replicas than reserved on the manager cluster",
+					}).
+					Obj(),
+			},
+		},
+		"partial scale-up gate off does not reconcile smaller remote grant": {
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(false),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 1, 6, "1500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 1, 6, "1500m", true).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
+			wantEvents:            []utiltesting.EventRecord{worker1AdmittedEvent},
+		},
+		"partial scale-up preserves in-place elastic scale-down without deactivating remote": {
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(3, 1, 6, "1500m", true).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 6, "1500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(3, 1, 6, "1500m", true).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(3, 1, true, 6, "1500m").Obj()},
+			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
+		},
+		"partial scale-up scales resource usage from stored assignment count when spec was scaled down": {
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(3, 1, 6, "1500m", true).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(3, 1, true, 2, "500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(3, 1, 2, "500m", true).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(3, 1, true, 2, "500m").Obj()},
+			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
+		},
+		"partial scale-up reconciles zero remote grant and zeroes manager resource usage": {
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 0, 6, "1500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(6, 0, true, 0, "0").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 0, 0, "0", true).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(6, 0, true, 0, "0").Obj()},
+			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
+			wantEvents:            []utiltesting.EventRecord{worker1AdmittedEvent},
+		},
+		"partial scale-up skips grant reconciliation when admission check is Retry": {
+			compareAdmission: true,
+			featureGates:     partialScaleUpGates(true),
+			reconcileFor:     "wl1",
+			managersWorkloads: []kueue.Workload{
+				*makeElasticManagerWL(6, 1, 6, "1500m", false).
+					AdmissionChecks(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStateRetry}).
+					Obj(),
+			},
+			managersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{
+				*makeElasticManagerWL(6, 1, 6, "1500m", false).
+					AdmissionChecks(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStateRetry}).
+					Obj(),
+			},
+			wantManagersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantWorker1Jobs:      []batchv1.Job{worker1SyncedJob},
+		},
+		"partial scale-up lowers partial-preemption retainedCount with reduced grant": {
+			compareAdmission: true,
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+				features.PartialPreemption:                                     true,
+			},
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				func() kueue.Workload {
+					wl := *makeElasticManagerWL(6, 1, 6, "1500m", true).
+						Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+						Obj()
+					wl.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: new(int32(1))}
+					wl.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: new(int32(4))}
+					return wl
+				}(),
+			},
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{
+				func() kueue.Workload {
+					wl := *makeElasticWorkerWL(6, 1, true, 2, "500m").
+						Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+						Obj()
+					wl.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: new(int32(1))}
+					return wl
+				}(),
+			},
+			wantManagersWorkloads: []kueue.Workload{
+				func() kueue.Workload {
+					wl := *makeElasticManagerWL(6, 1, 2, "500m", true).
+						Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+						Obj()
+					wl.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: new(int32(1))}
+					wl.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: new(int32(2))}
+					return wl
+				}(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{
+				func() kueue.Workload {
+					wl := *makeElasticWorkerWL(6, 1, true, 2, "500m").
+						Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+						Obj()
+					wl.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: new(int32(1))}
+					return wl
+				}(),
+			},
+			wantWorker1Jobs: []batchv1.Job{worker1SyncedJob},
+		},
 	}
 
 	for name, tc := range cases {
@@ -4520,11 +4787,12 @@ func TestWlReconcile(t *testing.T) {
 					t.Errorf("unexpected events (-want/+got):\n%s", diff)
 				}
 
+				caseCheckOpts := slices.Clone(objCheckOpts)
 				// The fake client with patch.Apply cannot reset the Admission field (patch.Merge can).
 				// However, other important Status fields (e.g. Conditions) still reflect the change,
-				// so we deliberately ignore the Admission field here.
-				if features.Enabled(features.WorkloadRequestUseMergePatch) {
-					objCheckOpts = append(objCheckOpts, cmpopts.IgnoreFields(kueue.WorkloadStatus{}, "Admission", "ClusterName"))
+				// so we deliberately ignore the Admission field here unless the case explicitly checks it.
+				if !tc.compareAdmission && features.Enabled(features.WorkloadRequestUseMergePatch) {
+					caseCheckOpts = append(caseCheckOpts, cmpopts.IgnoreFields(kueue.WorkloadStatus{}, "Admission", "ClusterName"))
 				}
 
 				gotManagersWorkloads := &kueue.WorkloadList{}
@@ -4538,7 +4806,7 @@ func TestWlReconcile(t *testing.T) {
 					for i := range tc.wantManagersWorkloads {
 						slices.Sort(tc.wantManagersWorkloads[i].Status.NominatedClusterNames)
 					}
-					if diff := cmp.Diff(tc.wantManagersWorkloads, gotManagersWorkloads.Items, objCheckOpts...); diff != "" {
+					if diff := cmp.Diff(tc.wantManagersWorkloads, gotManagersWorkloads.Items, caseCheckOpts...); diff != "" {
 						t.Errorf("unexpected manager's workloads (-want/+got):\n%s", diff)
 					}
 				}
@@ -4547,7 +4815,7 @@ func TestWlReconcile(t *testing.T) {
 				if err := worker1Client.List(ctx, gotWorker1Workloads); err != nil {
 					t.Errorf("unexpected list worker's workloads error: %s", err)
 				} else {
-					if diff := cmp.Diff(tc.wantWorker1Workloads, gotWorker1Workloads.Items, objCheckOpts...); diff != "" {
+					if diff := cmp.Diff(tc.wantWorker1Workloads, gotWorker1Workloads.Items, caseCheckOpts...); diff != "" {
 						t.Errorf("unexpected worker's workloads (-want/+got):\n%s", diff)
 					}
 				}
@@ -4556,7 +4824,7 @@ func TestWlReconcile(t *testing.T) {
 				if err := managerClient.List(ctx, gotManagersJobs); err != nil {
 					t.Errorf("unexpected list manager's jobs error %s", err)
 				} else {
-					if diff := cmp.Diff(tc.wantManagersJobs, gotManagersJobs.Items, objCheckOpts...); diff != "" {
+					if diff := cmp.Diff(tc.wantManagersJobs, gotManagersJobs.Items, caseCheckOpts...); diff != "" {
 						t.Errorf("unexpected manager's jobs (-want/+got):\n%s", diff)
 					}
 				}
@@ -4565,7 +4833,7 @@ func TestWlReconcile(t *testing.T) {
 				if err := worker1Client.List(ctx, gotWorker1Jobs); err != nil {
 					t.Error("unexpected list worker's jobs error")
 				} else {
-					if diff := cmp.Diff(tc.wantWorker1Jobs, gotWorker1Jobs.Items, objCheckOpts...); diff != "" {
+					if diff := cmp.Diff(tc.wantWorker1Jobs, gotWorker1Jobs.Items, caseCheckOpts...); diff != "" {
 						t.Errorf("unexpected worker's jobs (-want/+got):\n%s", diff)
 					}
 				}
@@ -4575,7 +4843,7 @@ func TestWlReconcile(t *testing.T) {
 					if err := worker2Client.List(ctx, gotWorker2Workloads); err != nil {
 						t.Errorf("unexpected list worker2 workloads error: %s", err)
 					} else {
-						if diff := cmp.Diff(tc.wantWorker2Workloads, gotWorker2Workloads.Items, objCheckOpts...); diff != "" {
+						if diff := cmp.Diff(tc.wantWorker2Workloads, gotWorker2Workloads.Items, caseCheckOpts...); diff != "" {
 							t.Errorf("unexpected worker2 workloads (-want/+got):\n%s", diff)
 						}
 					}
@@ -4584,7 +4852,7 @@ func TestWlReconcile(t *testing.T) {
 					if err := worker2Client.List(ctx, gotWorker2Jobs); err != nil {
 						t.Errorf("unexpected list worker2 jobs error: %s", err)
 					} else {
-						if diff := cmp.Diff(tc.wantWorker2Jobs, gotWorker2Jobs.Items, objCheckOpts...); diff != "" {
+						if diff := cmp.Diff(tc.wantWorker2Jobs, gotWorker2Jobs.Items, caseCheckOpts...); diff != "" {
 							t.Errorf("unexpected worker2 jobs (-want/+got):\n%s", diff)
 						}
 					}

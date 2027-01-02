@@ -58,6 +58,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	"sigs.k8s.io/kueue/pkg/util/api"
 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
@@ -755,7 +756,10 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 	// - workloads for which the priority boost has changed
 	// - workloads with tolerations added to their PodSets
 	for rem, remWl := range group.remotes {
-		if remWl != nil && (isRemoteSpecOutOfSync(group.local.Spec, remWl.Spec) || !ptr.Equal(group.local.Spec.PriorityBoost, remWl.Spec.PriorityBoost)) {
+		if remWl == nil || hasOversizedRemoteGrant(group.local, remWl) {
+			continue
+		}
+		if isRemoteSpecOutOfSync(expectedRemoteSpec(group.local), remWl.Spec) || !ptr.Equal(group.local.Spec.PriorityBoost, remWl.Spec.PriorityBoost) {
 			updated, err := updateRemoteWorkload(ctrl.LoggerInto(ctx, log), group.remoteClients[rem].getClient(), group.local, remWl)
 			if err != nil {
 				return reconcile.Result{}, fmt.Errorf("updating remote workload on worker cluster %q: %w", rem, err)
@@ -1044,6 +1048,21 @@ func (w *wlReconciler) reconcileAdmittingRemote(
 		return reconcile.Result{}, nil
 	}
 
+	if hasOversizedRemoteGrant(group.local, remoteWl) {
+		log.V(3).Info("Remote workload admitted more replicas than reserved on manager; deactivating remote workload")
+		err := workloadpatching.PatchAdmissionStatus(ctx, remoteCl, remoteWl, w.clock, func(remoteWl *kueue.Workload) (bool, error) {
+			return workload.SetDeactivationTarget(
+				remoteWl,
+				kueue.WorkloadEvictedOnManagerCluster,
+				"Remote workload admitted more replicas than reserved on the manager cluster",
+			), nil
+		})
+		if err != nil {
+			return reconcile.Result{}, fmt.Errorf("setting deactivation target on oversized remote workload on worker cluster %q: %w", admittingRemote, err)
+		}
+		return reconcile.Result{}, nil
+	}
+
 	if _, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin); err != nil {
 		return reconcile.Result{}, fmt.Errorf("validating remote controller object on worker cluster %q: %w", admittingRemote, err)
 	}
@@ -1163,7 +1182,8 @@ func applyInPlaceSpecUpdates(log klog.Logger, local, remote *kueue.Workload) boo
 		remotePreemptionGates = remote.Spec.PreemptionGates
 	}
 
-	specOutOfSync := isRemoteSpecOutOfSync(local.Spec, remote.Spec)
+	expectedSpec := expectedRemoteSpec(local)
+	specOutOfSync := isRemoteSpecOutOfSync(expectedSpec, remote.Spec)
 	boostOutOfSync := !ptr.Equal(local.Spec.PriorityBoost, remote.Spec.PriorityBoost)
 
 	// The priority boost is updated in place. Set it first, so that the
@@ -1173,8 +1193,8 @@ func applyInPlaceSpecUpdates(log klog.Logger, local, remote *kueue.Workload) boo
 	updated := boostOutOfSync && !specOutOfSync
 
 	// For elastic workloads detect a scale-down event and propagate changes to the remote.
-	if workloadslicing.IsElasticWorkload(local) && workloadslicing.ScaledDown(workload.ExtractPodSetCountsFromWorkload(remote), workload.ExtractPodSetCountsFromWorkload(local)) {
-		local.Spec.DeepCopyInto(&remote.Spec)
+	if workloadslicing.IsElasticWorkload(local) && workloadslicing.ScaledDown(workload.ExtractPodSetCountsFromWorkload(remote), workload.ExtractPodSetCounts(expectedSpec.PodSets)) {
+		expectedSpec.DeepCopyInto(&remote.Spec)
 		updated = true
 	}
 
@@ -1910,18 +1930,24 @@ func needsDelayedTopologyUpdate(local, remote *kueue.Workload) bool {
 }
 
 func (w *wlReconciler) syncAdmittingRemoteState(ctx context.Context, group *wlGroup, admittingRemote string, acs *kueue.AdmissionCheckState) error {
-	needsTopologyUpdate := needsDelayedTopologyUpdate(group.local, group.remotes[admittingRemote])
+	remoteWl := group.remotes[admittingRemote]
+	needsTopologyUpdate := needsDelayedTopologyUpdate(group.local, remoteWl)
 	wasReady := acs.State == kueue.CheckStateReady
 	needsACUpdate := acs.State == kueue.CheckStatePending ||
 		(wasReady && ptr.Deref(group.local.Status.ClusterName, "") != admittingRemote)
+	needsPartialGrantUpdate := (wasReady || needsACUpdate) && needsPartialGrantReconciliation(group.local, remoteWl)
 
-	if !needsTopologyUpdate && !needsACUpdate {
+	if !needsTopologyUpdate && !needsPartialGrantUpdate && !needsACUpdate {
 		return nil
 	}
 
 	if err := workloadpatching.PatchAdmissionStatus(ctx, w.client, group.local, w.clock, func(wl *kueue.Workload) (bool, error) {
 		if needsTopologyUpdate {
-			updateDelayedTopologyRequest(wl, group.remotes[admittingRemote])
+			updateDelayedTopologyRequest(wl, remoteWl)
+		}
+
+		if needsPartialGrantUpdate {
+			reconcilePartialAdmissionGrants(wl, remoteWl)
 		}
 
 		if needsACUpdate {
@@ -2037,6 +2063,137 @@ func (w *wlReconciler) workloadToOpenPreemptionGate(ctx context.Context, group *
 	return workloadToUngateClusterName, singleClusterPreemptionTimeout
 }
 
+func isElasticPartialScaleUpWorkload(wl *kueue.Workload) bool {
+	return features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
+		workloadslicing.IsElasticWorkload(wl)
+}
+
+func storedPodSetAssignmentCounts(wl *kueue.Workload) workload.PodSetsCounts {
+	if wl == nil || wl.Status.Admission == nil {
+		return nil
+	}
+	specCounts := workload.ExtractPodSetCountsFromWorkload(wl)
+	counts := make(workload.PodSetsCounts, len(wl.Status.Admission.PodSetAssignments))
+	for _, psa := range wl.Status.Admission.PodSetAssignments {
+		counts[psa.Name] = ptr.Deref(psa.Count, specCounts[psa.Name])
+	}
+	return counts
+}
+
+func hasOversizedRemoteGrant(local, remote *kueue.Workload) bool {
+	if !isElasticPartialScaleUpWorkload(local) || remote == nil || remote.Status.Admission == nil || local.Status.Admission == nil {
+		return false
+	}
+
+	// Compare stored admission counts on both sides rather than spec-capped
+	// counts so an ordinary in-place elastic scale-down is not mistaken for
+	// grant divergence, while an oversized remote admission is still caught
+	// even if the remote spec was scaled down.
+	localStored := storedPodSetAssignmentCounts(local)
+	remoteStored := storedPodSetAssignmentCounts(remote)
+	for _, remotePSA := range remote.Status.Admission.PodSetAssignments {
+		localCount, ok := localStored[remotePSA.Name]
+		if !ok {
+			continue
+		}
+		if remoteStored[remotePSA.Name] > localCount {
+			return true
+		}
+	}
+	return false
+}
+
+func targetPartialGrantCount(local *kueue.Workload, localPSA *kueue.PodSetAssignment, remoteCount int32) int32 {
+	targetCount := remoteCount
+	if localPSA.PartialPreemption != nil && localPSA.PartialPreemption.RetainedCount != nil {
+		if floor, ok := workload.PreemptionMinRetainedCount(local, localPSA.Name); ok && targetCount < floor {
+			targetCount = floor
+		}
+	}
+	return targetCount
+}
+
+func needsPartialGrantReconciliation(local, remote *kueue.Workload) bool {
+	if !isElasticPartialScaleUpWorkload(local) || remote == nil || remote.Status.Admission == nil || local.Status.Admission == nil {
+		return false
+	}
+
+	localStored := storedPodSetAssignmentCounts(local)
+	remoteStored := storedPodSetAssignmentCounts(remote)
+	for _, remotePSA := range remote.Status.Admission.PodSetAssignments {
+		localPSA := findPodSetAssignment(local.Status.Admission.PodSetAssignments, remotePSA.Name)
+		if localPSA == nil {
+			continue
+		}
+		targetCount := targetPartialGrantCount(local, localPSA, remoteStored[remotePSA.Name])
+		if targetCount < localStored[remotePSA.Name] {
+			return true
+		}
+	}
+	return false
+}
+
+func reconcilePartialAdmissionGrants(local, remote *kueue.Workload) {
+	if !isElasticPartialScaleUpWorkload(local) || remote == nil || remote.Status.Admission == nil || local.Status.Admission == nil {
+		return
+	}
+
+	// Compare and scale using stored PodSetAssignment counts (not spec-capped
+	// counts) so normal in-place elastic scale-downs leave local admission
+	// untouched and per-pod usage stays accurate when reconciling a smaller
+	// remote grant.
+	localStored := storedPodSetAssignmentCounts(local)
+	remoteStored := storedPodSetAssignmentCounts(remote)
+	formatter := resources.NewResourceFormatter()
+	for _, remotePSA := range remote.Status.Admission.PodSetAssignments {
+		localPSA := findPodSetAssignment(local.Status.Admission.PodSetAssignments, remotePSA.Name)
+		if localPSA == nil {
+			continue
+		}
+		localCount := localStored[remotePSA.Name]
+		targetCount := targetPartialGrantCount(local, localPSA, remoteStored[remotePSA.Name])
+		if targetCount >= localCount {
+			continue
+		}
+		if localCount > 0 && len(localPSA.ResourceUsage) > 0 {
+			res := resources.NewRequestsFromResourceList(localPSA.ResourceUsage)
+			res.Divide(int64(localCount))
+			res.Mul(int64(targetCount))
+			localPSA.ResourceUsage = res.ToResourceList(formatter)
+		}
+		localPSA.Count = new(targetCount)
+		if localPSA.PartialPreemption != nil && localPSA.PartialPreemption.RetainedCount != nil && *localPSA.PartialPreemption.RetainedCount > targetCount {
+			localPSA.PartialPreemption.RetainedCount = new(targetCount)
+		}
+	}
+}
+
+func expectedRemoteSpec(local *kueue.Workload) kueue.WorkloadSpec {
+	var spec kueue.WorkloadSpec
+	local.Spec.DeepCopyInto(&spec)
+	boundRemotePodSetCounts(&spec, local)
+	return spec
+}
+
+func boundRemotePodSetCounts(remoteSpec *kueue.WorkloadSpec, localWl *kueue.Workload) {
+	if !isElasticPartialScaleUpWorkload(localWl) || localWl.Status.Admission == nil {
+		return
+	}
+
+	grantedCounts := workload.ExtractGrantedPodSetCounts(localWl)
+	for i := range remoteSpec.PodSets {
+		ps := &remoteSpec.PodSets[i]
+		granted, ok := grantedCounts[ps.Name]
+		if !ok || granted >= ps.Count {
+			continue
+		}
+		ps.Count = granted
+		if ps.MinCount != nil && *ps.MinCount > granted {
+			ps.MinCount = new(granted)
+		}
+	}
+}
+
 func cloneForCreate(orig *kueue.Workload, origin string, preemptionGated bool) *kueue.Workload {
 	remoteWl := &kueue.Workload{}
 	remoteWl.ObjectMeta = api.CloneObjectMetaForCreation(&orig.ObjectMeta)
@@ -2046,6 +2203,7 @@ func cloneForCreate(orig *kueue.Workload, origin string, preemptionGated bool) *
 	}
 	remoteWl.Labels[kueue.MultiKueueOriginLabel] = origin
 	orig.Spec.DeepCopyInto(&remoteWl.Spec)
+	boundRemotePodSetCounts(&remoteWl.Spec, orig)
 
 	if features.Enabled(features.MultiKueueOrchestratedPreemption) && preemptionGated {
 		// Preemption gates should be treated independently on the remotes and manager,

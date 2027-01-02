@@ -2660,3 +2660,214 @@ func TestValidateWorkloadUpdatePartialPreemptionFloor(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateWorkloadUpdateMultiKueuePartialScaleUp(t *testing.T) {
+	admissionPath := field.NewPath("status", "admission")
+	now := time.Now().Truncate(time.Second)
+
+	makeWL := func(elastic, setMinCount bool, clusterName *string, nominated []string, count int32, cpuMilli int64, minRetained, retained *int32) *kueue.Workload {
+		ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6)
+		if setMinCount {
+			ps = ps.SetMinimumCount(1)
+		}
+		psObj := *ps.Obj()
+		if minRetained != nil {
+			psObj.PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: minRetained}
+		}
+		psa := utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+			Flavor(corev1.ResourceCPU, "default").
+			ResourceUsage(corev1.ResourceCPU, resource.NewMilliQuantity(cpuMilli, resource.DecimalSI).String()).
+			Count(count).
+			Obj()
+		if retained != nil {
+			psa.PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: retained}
+		}
+		b := utiltestingapi.MakeWorkload("wl", "ns").
+			PodSets(psObj).
+			ReserveQuotaAt(
+				utiltestingapi.MakeAdmission("cq").PodSets(psa).Obj(),
+				now,
+			)
+		if elastic {
+			b = b.Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
+		}
+		if minRetained != nil {
+			b = b.Annotation(constants.PartialPreemptionAnnotation, "true")
+		}
+		if clusterName != nil {
+			b = b.ClusterName(*clusterName)
+		}
+		if len(nominated) > 0 {
+			b = b.NominatedClusterNames(nominated...)
+		}
+		return b.Obj()
+	}
+
+	cases := map[string]struct {
+		gateEnabled       bool
+		partialPreemption bool
+		elastic           bool
+		setMinCount       bool
+		oldClusterName    *string
+		clusterName       *string
+		oldCount          int32
+		oldMilli          int64
+		newCount          int32
+		newMilli          int64
+		minRetained       *int32
+		oldRetained       *int32
+		newRetained       *int32
+		wantErr           field.ErrorList
+	}{
+		"proportional decrease on admitting MultiKueue elastic workload is allowed": {
+			gateEnabled: true,
+			elastic:     true,
+			setMinCount: true,
+			clusterName: new("worker1"),
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    2,
+			newMilli:    500,
+		},
+		"proportional decrease to zero on admitting MultiKueue elastic workload is allowed": {
+			gateEnabled: true,
+			elastic:     true,
+			setMinCount: true,
+			clusterName: new("worker1"),
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    0,
+			newMilli:    0,
+		},
+		"proportional decrease on already-ready MultiKueue elastic workload is allowed": {
+			gateEnabled:    true,
+			elastic:        true,
+			setMinCount:    true,
+			oldClusterName: new("worker1"),
+			clusterName:    new("worker1"),
+			oldCount:       6,
+			oldMilli:       1500,
+			newCount:       2,
+			newMilli:       500,
+		},
+		"proportional decrease with partial preemption lowers retainedCount to reduced grant": {
+			gateEnabled:       true,
+			partialPreemption: true,
+			elastic:           true,
+			setMinCount:       true,
+			oldClusterName:    new("worker1"),
+			clusterName:       new("worker1"),
+			oldCount:          6,
+			oldMilli:          1500,
+			newCount:          2,
+			newMilli:          500,
+			minRetained:       new(int32(1)),
+			oldRetained:       new(int32(4)),
+			newRetained:       new(int32(2)),
+		},
+		"proportional decrease with partial preemption respects minRetainedCount floor": {
+			gateEnabled:       true,
+			partialPreemption: true,
+			elastic:           true,
+			setMinCount:       true,
+			oldClusterName:    new("worker1"),
+			clusterName:       new("worker1"),
+			oldCount:          6,
+			oldMilli:          1500,
+			newCount:          3,
+			newMilli:          750,
+			minRetained:       new(int32(3)),
+			oldRetained:       new(int32(4)),
+			newRetained:       new(int32(3)),
+		},
+		"non-proportional decrease is rejected": {
+			gateEnabled: true,
+			elastic:     true,
+			setMinCount: true,
+			clusterName: new("worker1"),
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    2,
+			newMilli:    1000,
+			wantErr:     field.ErrorList{field.Invalid(admissionPath, nil, "")},
+		},
+		"increase is rejected": {
+			gateEnabled: true,
+			elastic:     true,
+			setMinCount: true,
+			clusterName: new("worker1"),
+			oldCount:    2,
+			oldMilli:    500,
+			newCount:    4,
+			newMilli:    1000,
+			wantErr:     field.ErrorList{field.Invalid(admissionPath, nil, "")},
+		},
+		"rejected when ClusterName is not set": {
+			gateEnabled: true,
+			elastic:     true,
+			setMinCount: true,
+			clusterName: nil,
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    2,
+			newMilli:    500,
+			wantErr:     field.ErrorList{field.Invalid(admissionPath, nil, "")},
+		},
+		"rejected when ClusterName is empty string": {
+			gateEnabled: true,
+			elastic:     true,
+			setMinCount: true,
+			clusterName: new(""),
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    2,
+			newMilli:    500,
+			wantErr: field.ErrorList{
+				field.Invalid(admissionPath, nil, ""),
+				field.Invalid(field.NewPath("status", "clusterName"), nil, ""),
+			},
+		},
+		"rejected when partial scale-up feature gate is off": {
+			gateEnabled: false,
+			elastic:     true,
+			setMinCount: false,
+			clusterName: new("worker1"),
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    2,
+			newMilli:    500,
+			wantErr:     field.ErrorList{field.Invalid(admissionPath, nil, "")},
+		},
+		"rejected for non-elastic workload": {
+			gateEnabled: true,
+			elastic:     false,
+			setMinCount: true,
+			clusterName: new("worker1"),
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    2,
+			newMilli:    500,
+			wantErr:     field.ErrorList{field.Invalid(admissionPath, nil, "")},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, tc.gateEnabled)
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
+
+			var nominated []string
+			if tc.oldClusterName == nil && tc.clusterName != nil && *tc.clusterName != "" {
+				nominated = []string{*tc.clusterName}
+			}
+			before := makeWL(tc.elastic, tc.setMinCount, tc.oldClusterName, nominated, tc.oldCount, tc.oldMilli, tc.minRetained, tc.oldRetained)
+			after := makeWL(tc.elastic, tc.setMinCount, tc.clusterName, nil, tc.newCount, tc.newMilli, tc.minRetained, tc.newRetained)
+
+			errList := ValidateWorkloadUpdate(after, before)
+			if diff := cmp.Diff(tc.wantErr, errList, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("unexpected validation errors (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
