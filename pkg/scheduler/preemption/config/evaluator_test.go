@@ -764,62 +764,106 @@ func TestPreemptionEvaluatorOverlappingTASCandidates(t *testing.T) {
 		utiltestingapi.MakeResourceFlavor("tas-overlap").TopologyName("hostname").NodeLabel("tas-node", "true").Obj(),
 		utiltestingapi.MakeResourceFlavor("tas-disjoint").TopologyName("hostname").NodeLabel("tas-other", "true").Obj(),
 	}
-	makeNode := func(name, label string) *corev1.Node {
-		return testingnode.MakeNode(name).
-			Label(corev1.LabelHostname, name).
-			Label(label, "true").
-			StatusAllocatable(corev1.ResourceList{
-				corev1.ResourceCPU:    resource.MustParse("4"),
-				corev1.ResourceMemory: resource.MustParse("4Gi"),
-				corev1.ResourcePods:   resource.MustParse("10"),
-			}).
-			Ready().
-			Obj()
-	}
+	baseNode := testingnode.MakeNode("").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("4"),
+			corev1.ResourceMemory: resource.MustParse("4Gi"),
+			corev1.ResourcePods:   resource.MustParse("10"),
+		}).
+		Ready()
 	nodes := []*corev1.Node{
-		makeNode("x1", "tas-node"),
-		makeNode("x2", "tas-node"),
-		makeNode("y1", "tas-other"),
+		baseNode.Clone().Name("x1").Label(corev1.LabelHostname, "x1").Label("tas-node", "true").Obj(),
+		baseNode.Clone().Name("x2").Label(corev1.LabelHostname, "x2").Label("tas-node", "true").Obj(),
+		baseNode.Clone().Name("y1").Label(corev1.LabelHostname, "y1").Label("tas-other", "true").Obj(),
 	}
-	makeClusterQueue := func(name, flavor string) *kueue.ClusterQueue {
-		return utiltestingapi.MakeClusterQueue(name).
-			Cohort("all").
-			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor).
+	baseClusterQueue := utiltestingapi.MakeClusterQueue("").Cohort("all")
+	clusterQueues := []*kueue.ClusterQueue{
+		baseClusterQueue.Clone().Name("a").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
 				Resource(corev1.ResourceCPU, "10").
 				Resource(corev1.ResourceMemory, "10Gi").
 				Obj()).
-			Obj()
-	}
-	clusterQueues := []*kueue.ClusterQueue{
-		makeClusterQueue("a", "tas-default"),
-		makeClusterQueue("b", "tas-overlap"),
-		makeClusterQueue("c", "tas-disjoint"),
-	}
-	admittedWl := func(name string, cq kueue.ClusterQueueReference, flavor kueue.ResourceFlavorReference, res corev1.ResourceName, qty, node string) *kueue.Workload {
-		return utiltestingapi.MakeWorkload(name, "").
-			UID(types.UID(name)).
-			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-				RequiredTopologyRequest(corev1.LabelHostname).
-				Request(res, qty).
+			Obj(),
+		baseClusterQueue.Clone().Name("b").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-overlap").
+				Resource(corev1.ResourceCPU, "10").
+				Resource(corev1.ResourceMemory, "10Gi").
 				Obj()).
-			ReserveQuotaAt(utiltestingapi.MakeAdmission(cq).
-				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-					Assignment(res, flavor, qty).
-					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
-						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{node}, 1).Obj()).
-						Obj()).
-					Obj()).
-				Obj(), now).
-			AdmittedAt(true, now).
-			Obj()
+			Obj(),
+		baseClusterQueue.Clone().Name("c").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-disjoint").
+				Resource(corev1.ResourceCPU, "10").
+				Resource(corev1.ResourceMemory, "10Gi").
+				Obj()).
+			Obj(),
 	}
 	// The workload using memory only doesn't use the flavor resource needing
 	// preemption, but still holds capacity on the nodes of its flavor.
 	admitted := []*kueue.Workload{
-		admittedWl("a1", "a", "tas-default", corev1.ResourceCPU, "1", "x2"),
-		admittedWl("a-mem", "a", "tas-default", corev1.ResourceMemory, "1Gi", "x1"),
-		admittedWl("b1", "b", "tas-overlap", corev1.ResourceCPU, "1", "x1"),
-		admittedWl("c1", "c", "tas-disjoint", corev1.ResourceCPU, "1", "y1"),
+		utiltestingapi.MakeWorkload("a1", "").
+			UID("a1").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1").
+				Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("a").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment(corev1.ResourceCPU, "tas-default", "1").
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x2"}, 1).Obj()).
+						Obj()).
+					Obj()).
+				Obj(), now).
+			AdmittedAt(true, now).
+			Obj(),
+		utiltestingapi.MakeWorkload("a-mem", "").
+			UID("a-mem").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceMemory, "1Gi").
+				Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("a").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment(corev1.ResourceMemory, "tas-default", "1Gi").
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+						Obj()).
+					Obj()).
+				Obj(), now).
+			AdmittedAt(true, now).
+			Obj(),
+		utiltestingapi.MakeWorkload("b1", "").
+			UID("b1").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1").
+				Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("b").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment(corev1.ResourceCPU, "tas-overlap", "1").
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+						Obj()).
+					Obj()).
+				Obj(), now).
+			AdmittedAt(true, now).
+			Obj(),
+		utiltestingapi.MakeWorkload("c1", "").
+			UID("c1").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1").
+				Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("c").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment(corev1.ResourceCPU, "tas-disjoint", "1").
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y1"}, 1).Obj()).
+						Obj()).
+					Obj()).
+				Obj(), now).
+			AdmittedAt(true, now).
+			Obj(),
 	}
 
 	tests := map[string]struct {
