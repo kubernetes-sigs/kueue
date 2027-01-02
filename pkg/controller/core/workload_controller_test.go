@@ -2072,9 +2072,10 @@ func TestAfsAccountedUsageReadRace(t *testing.T) {
 	wg.Wait()
 }
 
-// The anchor prices reservations rather than Workloads: a Workload that loses
-// its reservation before admission and reserves again settles a second entry
-// penalty, where the admitted anchor charges it once per admission.
+// A Workload is charged one entry penalty per LocalQueue lifetime. Losing a
+// reservation before admission and reserving again on the same LocalQueue
+// must not settle a second penalty. Usage while holding quota is still
+// accounted without an additional entry penalty.
 func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lqKey := utilqueue.NewLocalQueueReference("ns", "lq")
@@ -2088,20 +2089,23 @@ func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 		Obj()
 	pending := baseWl.Clone().Obj()
 	quotaReserved := baseWl.Clone().ReserveQuotaAt(admission, now).Obj()
+	wlRef := queueafs.WorkloadReference(workload.Key(quotaReserved))
 
 	cases := map[string]struct {
 		atQuotaReservation bool
 		// The fake clock never advances, so every settlement decays with elapsed
 		// zero and the consumed history holds exactly the settled penalties: half
-		// of the 4 CPU request each, from usageSamplingInterval == usageHalfLifeTime.
+		// of the 4 CPU request, from usageSamplingInterval == usageHalfLifeTime.
 		wantAfterFirstMilli  int64
 		wantAfterSecondMilli int64
+		wantSettled          bool
 	}{
 		"the admitted anchor settles neither reservation": {},
-		"the quota-reservation anchor settles both": {
+		"the quota-reservation anchor settles once": {
 			atQuotaReservation:   true,
 			wantAfterFirstMilli:  2_000,
-			wantAfterSecondMilli: 4_000,
+			wantAfterSecondMilli: 2_000,
+			wantSettled:          true,
 		},
 	}
 	for name, tc := range cases {
@@ -2114,7 +2118,7 @@ func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 				penalty := afs.CalculateEntryPenalty(
 					workload.NewInfo(log, quotaReserved).SumTotalRequests(),
 					reconciler.admissionFSConfig)
-				qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(quotaReserved)), penalty, now)
+				qManager.AfsUsageLedger.PushPenalty(lqKey, wlRef, penalty, now)
 				reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
 					ObjectOld: pending.DeepCopy(),
 					ObjectNew: quotaReserved.DeepCopy(),
@@ -2138,6 +2142,10 @@ func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 				ObjectOld: quotaReserved.DeepCopy(),
 				ObjectNew: pending.DeepCopy(),
 			})
+			entry, _ := qManager.AfsUsageLedger.Get(lqKey)
+			if got := entry.HasSettledPenalty(wlRef); got != tc.wantSettled {
+				t.Errorf("after reservation loss: HasSettledPenalty() = %t, want %t", got, tc.wantSettled)
+			}
 			reserve()
 			if got := consumedMilli(); got != tc.wantAfterSecondMilli {
 				t.Errorf("after the second reservation: want %dm consumed, got %dm", tc.wantAfterSecondMilli, got)
@@ -4611,6 +4619,123 @@ func TestRepeatedAfsSettlementFoldsPenaltyOnce(t *testing.T) {
 	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
 		t.Errorf("penalty still pending after settlement: %v", qManager.AfsUsageLedger.PeekPenalty(lqKey))
 	}
+	if !entry.HasSettledPenalty(queueafs.WorkloadReference(workload.Key(wl))) {
+		t.Error("expected the Workload identity to be retained after settlement")
+	}
+}
+
+// Admit → evict → re-admit must not fold a second entry penalty for the same
+// Workload and LocalQueue. Settlement used to drop the Workload identity, so a
+// later re-push was treated as a new charge.
+func TestAdmitEvictReadmitDoesNotDoubleChargeAfsEntryPenalty(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	lqKey := utilqueue.NewLocalQueueReference("ns", "lq")
+
+	makeWl := func() *utiltestingapi.WorkloadWrapper {
+		return utiltestingapi.MakeWorkload("wl", "ns").
+			Queue("lq").
+			Active(true).
+			Request(corev1.ResourceCPU, "4")
+	}
+	makeAdmission := func() *kueue.Admission {
+		return utiltestingapi.MakeAdmission("cq").
+			PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "rf", "4").Obj()).
+			Obj()
+	}
+	pending := makeWl().Obj()
+	admitted := makeWl().
+		ReserveQuotaAt(makeAdmission(), now).
+		AdmittedAt(true, now).
+		Obj()
+
+	afsConfig := &configapi.AdmissionFairSharing{
+		UsageHalfLifeTime:     metav1.Duration{Duration: time.Minute},
+		UsageSamplingInterval: metav1.Duration{Duration: time.Second},
+	}
+	fakeClock := testingclock.NewFakeClock(now)
+	cl := utiltesting.NewClientBuilder().Build()
+	recorder := &utiltesting.EventRecorder{}
+	cqCache := schdcache.New(cl, schdcache.WithAdmissionFairSharing(afsConfig))
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+		qcache.WithClock(fakeClock),
+		qcache.WithAdmissionFairSharing(afsConfig),
+		qcache.WithPreemptionExpectations(preemptexpectations.New()))
+	reconciler := NewWorkloadReconciler(cl, qManager, cqCache, recorder,
+		WithAdmissionFairSharing(afsConfig),
+		WithPreemptionExpectations(preemptexpectations.New()))
+	reconciler.clock = fakeClock
+
+	ctx, log := utiltesting.ContextWithLog(t)
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+		Active(metav1.ConditionTrue).
+		Obj()
+	setupClusterQueue(ctx, t, cl, qManager, cqCache, cq, false)
+	lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj()
+	setupLocalQueue(ctx, t, cl, qManager, lq, false)
+	if err := cqCache.AddLocalQueue(lq); err != nil {
+		t.Fatalf("couldn't add the local queue to the scheduler cache: %v", err)
+	}
+
+	seeded := afs.CalculateEntryPenalty(workload.NewInfo(log, admitted).SumTotalRequests(), afsConfig)
+	if len(seeded) == 0 {
+		t.Fatal("the seeded penalty is empty, so the settlement would fold nothing and the test would pass")
+	}
+	wlRef := queueafs.WorkloadReference(workload.Key(admitted))
+	qManager.AfsUsageLedger.PushPenalty(lqKey, wlRef, seeded, now)
+
+	reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
+		ObjectOld: pending.DeepCopy(),
+		ObjectNew: admitted.DeepCopy(),
+	})
+
+	entry, found := qManager.AfsUsageLedger.Get(lqKey)
+	if !found {
+		t.Fatal("expected an AfsUsageLedger entry after the first admission")
+	}
+	firstCPU := entry.Usage.AsResourceList()[corev1.ResourceCPU]
+	if firstCPU.IsZero() {
+		t.Fatal("first admission did not fold the entry penalty into consumed usage")
+	}
+	if !entry.HasSettledPenalty(wlRef) {
+		t.Fatal("expected the Workload identity to be retained after the first settlement")
+	}
+
+	reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
+		ObjectOld: admitted.DeepCopy(),
+		ObjectNew: pending.DeepCopy(),
+	})
+
+	entry, _ = qManager.AfsUsageLedger.Get(lqKey)
+	if !entry.HasSettledPenalty(wlRef) {
+		t.Fatal("eviction dropped the settled identity; re-admission would double-charge")
+	}
+	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
+		t.Errorf("eviction re-created a pending penalty: %v", qManager.AfsUsageLedger.PeekPenalty(lqKey))
+	}
+
+	// Re-assume after eviction: the scheduler would PushPenalty again because
+	// the Workload no longer holds a reservation.
+	qManager.AfsUsageLedger.PushPenalty(lqKey, wlRef, seeded, now)
+	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
+		t.Errorf("re-push after settlement inflated pending usage: %v", qManager.AfsUsageLedger.PeekPenalty(lqKey))
+	}
+
+	reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
+		ObjectOld: pending.DeepCopy(),
+		ObjectNew: admitted.DeepCopy(),
+	})
+
+	entry, found = qManager.AfsUsageLedger.Get(lqKey)
+	if !found {
+		t.Fatal("expected an AfsUsageLedger entry after re-admission")
+	}
+	if got := entry.Usage.AsResourceList()[corev1.ResourceCPU]; !got.Equal(firstCPU) {
+		t.Errorf("consumed CPU after admit → evict → re-admit = %s, want %s (folded once)", got.String(), firstCPU.String())
+	}
+	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
+		t.Errorf("penalty still pending after re-admission: %v", qManager.AfsUsageLedger.PeekPenalty(lqKey))
+	}
 }
 
 func TestReconcileScaleDown(t *testing.T) {
@@ -4676,5 +4801,125 @@ func TestReconcileScaleDown(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A SharedInformer can report delete+create of the same namespaced name as
+// Update(oldUID, newUID). The replacement must not inherit the previous
+// object's settled marker, or its first admission would skip the entry penalty.
+func TestDifferentUIDUpdateDoesNotInheritSettledAfsEntryPenalty(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	lqKey := utilqueue.NewLocalQueueReference("ns", "lq")
+
+	makeWl := func(uid types.UID) *utiltestingapi.WorkloadWrapper {
+		return utiltestingapi.MakeWorkload("wl", "ns").
+			UID(uid).
+			Queue("lq").
+			Active(true).
+			Request(corev1.ResourceCPU, "4")
+	}
+	makeAdmission := func() *kueue.Admission {
+		return utiltestingapi.MakeAdmission("cq").
+			PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "rf", "4").Obj()).
+			Obj()
+	}
+	pendingA := makeWl("uid-a").Obj()
+	admittedA := makeWl("uid-a").
+		ReserveQuotaAt(makeAdmission(), now).
+		AdmittedAt(true, now).
+		Obj()
+	pendingB := makeWl("uid-b").Obj()
+	admittedB := makeWl("uid-b").
+		ReserveQuotaAt(makeAdmission(), now).
+		AdmittedAt(true, now).
+		Obj()
+
+	afsConfig := &configapi.AdmissionFairSharing{
+		UsageHalfLifeTime:     metav1.Duration{Duration: time.Minute},
+		UsageSamplingInterval: metav1.Duration{Duration: time.Second},
+	}
+	fakeClock := testingclock.NewFakeClock(now)
+	cl := utiltesting.NewClientBuilder().Build()
+	recorder := &utiltesting.EventRecorder{}
+	cqCache := schdcache.New(cl, schdcache.WithAdmissionFairSharing(afsConfig))
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+		qcache.WithClock(fakeClock),
+		qcache.WithAdmissionFairSharing(afsConfig),
+		qcache.WithPreemptionExpectations(preemptexpectations.New()))
+	reconciler := NewWorkloadReconciler(cl, qManager, cqCache, recorder,
+		WithAdmissionFairSharing(afsConfig),
+		WithPreemptionExpectations(preemptexpectations.New()))
+	reconciler.clock = fakeClock
+
+	ctx, log := utiltesting.ContextWithLog(t)
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+		Active(metav1.ConditionTrue).
+		Obj()
+	setupClusterQueue(ctx, t, cl, qManager, cqCache, cq, false)
+	lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj()
+	setupLocalQueue(ctx, t, cl, qManager, lq, false)
+	if err := cqCache.AddLocalQueue(lq); err != nil {
+		t.Fatalf("couldn't add the local queue to the scheduler cache: %v", err)
+	}
+
+	seeded := afs.CalculateEntryPenalty(workload.NewInfo(log, admittedA).SumTotalRequests(), afsConfig)
+	if len(seeded) == 0 {
+		t.Fatal("the seeded penalty is empty, so the settlement would fold nothing and the test would pass")
+	}
+	wlRef := queueafs.WorkloadReference(workload.Key(admittedA))
+	qManager.AfsUsageLedger.PushPenalty(lqKey, wlRef, seeded, now)
+
+	reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
+		ObjectOld: pendingA.DeepCopy(),
+		ObjectNew: admittedA.DeepCopy(),
+	})
+
+	entry, found := qManager.AfsUsageLedger.Get(lqKey)
+	if !found {
+		t.Fatal("expected an AfsUsageLedger entry after the first admission")
+	}
+	firstCPU := entry.Usage.AsResourceList()[corev1.ResourceCPU]
+	if firstCPU.IsZero() {
+		t.Fatal("first admission did not fold the entry penalty into consumed usage")
+	}
+	if !entry.HasSettledPenalty(wlRef) {
+		t.Fatal("expected UID A's settled identity after the first settlement")
+	}
+
+	reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
+		ObjectOld: admittedA.DeepCopy(),
+		ObjectNew: pendingB.DeepCopy(),
+	})
+
+	entry, _ = qManager.AfsUsageLedger.Get(lqKey)
+	if entry.HasSettledPenalty(wlRef) {
+		t.Fatal("Update from UID A to UID B retained A's settled marker")
+	}
+	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
+		t.Errorf("UID replacement left a pending penalty: %v", qManager.AfsUsageLedger.PeekPenalty(lqKey))
+	}
+
+	qManager.AfsUsageLedger.PushPenalty(lqKey, wlRef, seeded, now)
+	if !qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
+		t.Fatal("PushPenalty for UID B was suppressed by A's settled marker")
+	}
+
+	reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
+		ObjectOld: pendingB.DeepCopy(),
+		ObjectNew: admittedB.DeepCopy(),
+	})
+
+	entry, found = qManager.AfsUsageLedger.Get(lqKey)
+	if !found {
+		t.Fatal("expected an AfsUsageLedger entry after UID B's admission")
+	}
+	wantCPU := firstCPU.DeepCopy()
+	wantCPU.Add(firstCPU)
+	if got := entry.Usage.AsResourceList()[corev1.ResourceCPU]; !got.Equal(wantCPU) {
+		t.Errorf("consumed CPU after UID replacement = %s, want %s (both first-entry penalties)", got.String(), wantCPU.String())
+	}
+	if !entry.HasSettledPenalty(wlRef) {
+		t.Error("expected UID B's settled identity after its first admission")
 	}
 }
