@@ -45,7 +45,7 @@ jobs:
           version=$(printf '%s\n' "$base_go" "$head_go" | LC_ALL=C sort -V | tail -1)
           echo "image=golang:$version" >> "$GITHUB_OUTPUT"
       # Pilot revision with the Go verdict and Docker fixes exercised on the fork.
-      - uses: Joey0v0/kueue/.github/actions/redreceipt@77fddbd4c74385244dadd68ce8a880179f77eeb3
+      - uses: Joey0v0/kueue/.github/actions/redreceipt@aabf1c8be7b64df0a832662921d90a92b4ca7115
         if: steps.go-image.outcome == 'success'
         continue-on-error: true
         with:
