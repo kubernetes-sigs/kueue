@@ -22,9 +22,11 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
@@ -5056,6 +5058,13 @@ func TestCandidatesOrdering(t *testing.T) {
 		Obj())
 	wlMidUsageLq.LocalQueueFSUsage = new(0.5)
 
+	wlMidUsageOtherLq := workload.NewInfo(log, utiltestingapi.MakeWorkload("mid_other_lq_usage", "").
+		Queue("mid_other_usage_lq").
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(preemptorCq)).Obj(), now).
+		Priority(5).
+		Obj())
+	wlMidUsageOtherLq.LocalQueueFSUsage = new(0.5)
+
 	wlHighUsageLqDifCQ := workload.NewInfo(log, utiltestingapi.MakeWorkload("high_lq_usage_different_cq", "").
 		Queue("high_usage_lq_different_cq").
 		ReserveQuotaAt(utiltestingapi.MakeAdmission("different_cq").Obj(), now).
@@ -5081,6 +5090,7 @@ func TestCandidatesOrdering(t *testing.T) {
 		candidates     []workload.Info
 		wantCandidates []workload.Reference
 		featureGates   map[featuregate.Feature]bool
+		wantLQUsageLog bool
 	}{
 		"workloads sorted by priority": {
 			candidates: []workload.Info{
@@ -5175,6 +5185,7 @@ func TestCandidatesOrdering(t *testing.T) {
 				*wlMidUsageLq,
 			},
 			wantCandidates: []workload.Reference{"mid_lq_usage", "low_lq_usage"},
+			wantLQUsageLog: true,
 		},
 		"workloads from same-named LQs in different namespaces are sorted by LQ usage": {
 			candidates: []workload.Info{
@@ -5182,6 +5193,15 @@ func TestCandidatesOrdering(t *testing.T) {
 				*wlHighUsageSameNameLq,
 			},
 			wantCandidates: []workload.Reference{"high_same_name_lq_usage", "low_same_name_lq_usage"},
+			wantLQUsageLog: true,
+		},
+		"workloads from different LQs with equal LQ usage fall back to priority": {
+			candidates: []workload.Info{
+				*wlMidUsageLq,
+				*wlMidUsageOtherLq,
+			},
+			wantCandidates: []workload.Reference{"mid_other_lq_usage", "mid_lq_usage"},
+			wantLQUsageLog: false,
 		},
 		"workloads from different CQ are sorted based on priority and timestamp": {
 			candidates: []workload.Info{
@@ -5191,17 +5211,28 @@ func TestCandidatesOrdering(t *testing.T) {
 			wantCandidates: []workload.Reference{"high_lq_usage_different_cq", "mid_lq_usage"},
 		}}
 
-	for _, tc := range cases {
-		features.SetFeatureGatesDuringTest(t, tc.featureGates)
-		slices.SortFunc(tc.candidates, func(a, b workload.Info) int {
-			return policy.CandidatesOrdering(log, features.Enabled(features.AdmissionFairSharing), &a, &b, kueue.ClusterQueueReference(preemptorCq), now)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			var gotLQUsageLog bool
+			orderingLog := funcr.New(func(_, args string) {
+				if strings.Contains(args, "Comparing workloads by LocalQueue fair sharing usage") {
+					gotLQUsageLog = true
+				}
+			}, funcr.Options{Verbosity: 5})
+			slices.SortFunc(tc.candidates, func(a, b workload.Info) int {
+				return policy.CandidatesOrdering(orderingLog, features.Enabled(features.AdmissionFairSharing), &a, &b, kueue.ClusterQueueReference(preemptorCq), now)
+			})
+			got := utilslices.Map(tc.candidates, func(c *workload.Info) workload.Reference {
+				return workload.Reference(c.Obj.Name)
+			})
+			if diff := cmp.Diff(tc.wantCandidates, got); diff != "" {
+				t.Errorf("Sorted with wrong order (-want,+got):\n%s", diff)
+			}
+			if gotLQUsageLog != tc.wantLQUsageLog {
+				t.Errorf("Logged LQ fair sharing usage comparison = %v, want %v", gotLQUsageLog, tc.wantLQUsageLog)
+			}
 		})
-		got := utilslices.Map(tc.candidates, func(c *workload.Info) workload.Reference {
-			return workload.Reference(c.Obj.Name)
-		})
-		if diff := cmp.Diff(tc.wantCandidates, got); diff != "" {
-			t.Errorf("Sorted with wrong order (-want,+got):\n%s", diff)
-		}
 	}
 }
 

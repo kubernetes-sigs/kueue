@@ -40,21 +40,6 @@ updates:
       - dependency-name: k8s.io/*
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
-  # The site imports Docsy as a Hugo module, which go.mod marks as indirect.
-  # Dependabot skips indirect Go dependencies unless they are explicitly allowed.
-  - package-ecosystem: "gomod"
-    directory: "/site"
-    allow:
-      - dependency-type: "all"
-    schedule:
-      interval: "weekly"
-      day: "tuesday"
-    labels:
-      - "ok-to-test"
-      - "release-note-none"
-      - "dependencies"
-      - "area/dependency"
-
   - package-ecosystem: "github-actions"
     directories:
       - "/"
@@ -86,6 +71,7 @@ updates:
       - "/hack/testing/agnhost"
       - "/hack/testing/cypress"
       - "/hack/testing/linkchecker"
+      - "/hack/testing/lychee"
       - "/hack/testing/npm"
       - "/hack/testing/prometheus"
       - "/hack/testing/prometheus-operator"
@@ -144,6 +130,10 @@ updates:
       mui-packages:
         patterns:
           - "@mui/*"
+      # Docsy minor releases can change the site layout or require a newer Hugo; one PR keeps them easy to review.
+      docsy:
+        patterns:
+          - "@docsy/*"
       # Prettier output can change even in patch releases; one PR keeps reformatting separate from other bumps.
       prettier:
         patterns:
@@ -165,6 +155,7 @@ updates:
           - "minor"
           - "patch"
         exclude-patterns:
+          - "@docsy/*"
           - "@mui/*"
           - "prettier"
           - "vite"

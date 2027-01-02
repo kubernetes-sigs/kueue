@@ -8,6 +8,9 @@ enableRobotsTXT = true
 ###############################################################################
 # Docsy
 ###############################################################################
+# The theme is the @docsy/theme npm package, so its version is in package.json.
+themesDir = "node_modules"
+
 enableGitInfo = true
 
 # language settings
@@ -194,7 +197,7 @@ ignoreFiles = []
   [module.hugoVersion]
     extended = true
   [[module.imports]]
-    path = "github.com/docsy/docsy/theme"
+    path = "@docsy/theme"
     disable = false
 
 [security]

@@ -944,6 +944,31 @@ valid-pod-1   1/1     Running   0          <unknown>
 valid-pod-1   1/1     Running   0          <unknown>
 `,
 		},
+		"list pods with api-group filter when another group serves the same kind": {
+			job: &batchv1.Job{
+				Kind:      "Job",
+				Name:      "test-job",
+				Namespace: metav1.NamespaceDefault,
+				Labels: map[string]string{
+					batchv1.JobNameLabel: "test-job",
+				},
+			},
+			pods: []corev1.Pod{
+				*basePod.Clone().
+					Name("valid-pod-1").
+					Label(batchv1.JobNameLabel, "test-job").
+					Obj(),
+			},
+			mapperGVKs: []schema.GroupVersionKind{
+				batchv1.SchemeGroupVersion.WithKind("Job"),
+				{Group: "batch.volcano.sh", Version: "v1alpha1", Kind: "Job"},
+				corev1.SchemeGroupVersion.WithKind("Pod"),
+			},
+			args: []string{"--for", "job.batch/test-job"},
+			wantOut: `NAME          READY   STATUS    RESTARTS   AGE
+valid-pod-1   1/1     Running   0          <unknown>
+`,
+		},
 	}
 
 	for name, tc := range testCases {

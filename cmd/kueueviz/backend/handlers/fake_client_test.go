@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	authorizationv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -57,7 +58,8 @@ func newFakeClient(t *testing.T, funcs *interceptor.Funcs, objs ...ctrlclient.Ob
 		t.Fatalf("adding kueue scheme: %v", err)
 	}
 
-	builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...)
+	builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+		WithIndex(&corev1.Event{}, EventInvolvedObjectUIDField, IndexEventByInvolvedObjectUID)
 	if funcs != nil {
 		builder = builder.WithInterceptorFuncs(*funcs)
 	}

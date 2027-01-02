@@ -63,7 +63,7 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 	// 1. Hierarchy candidates. Candidates over which the incoming workload has a
 	//    hierarchical advantage (it is closer to the quota used by the candidate).
 	//    We can preempt such candidates regardless of their priority.
-	// 2. Priority candidates. Candidates over which there is no hiearchical advantage
+	// 2. Priority candidates. Candidates over which there is no hierarchical advantage
 	//    but the possibility to preempt is determined based on priorities.
 	//    We respect the BorrowWithinCohort configuration only for these candidates.
 	// 3. Same queue candidates.

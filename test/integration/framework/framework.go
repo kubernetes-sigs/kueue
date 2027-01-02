@@ -345,6 +345,10 @@ func (f *Framework) StartManager(ctx context.Context, cfg *rest.Config, managerS
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			conn.Close()
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		// Wait until the caches are synced. Stopping the manager before that
+		// can block forever, see controller-runtime#3629.
+		gomega.Eventually(mgr.Elected()).WithContext(ctx).WithTimeout(behavioral.Timeout).Should(gomega.BeClosed(), "manager did not finish starting")
 	})
 }
 
@@ -370,6 +374,8 @@ func (f *Framework) StopManager(ctx context.Context) {
 			ginkgo.GinkgoLogr.Info("manager stopped")
 		case <-ctx.Done():
 			ginkgo.GinkgoLogr.Info("manager stop canceled")
+		case <-time.After(behavioral.LongTimeout):
+			ginkgo.Fail("manager did not stop within " + behavioral.LongTimeout.String())
 		}
 	})
 }
