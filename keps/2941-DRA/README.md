@@ -38,8 +38,10 @@ tags, and then generate with `hack/update-toc.sh`.
     - [Story 7](#story-7)
     - [Story 8](#story-8)
     - [Story 9: GPU Pods packed onto a node with too few devices](#story-9-gpu-pods-packed-onto-a-node-with-too-few-devices)
+    - [Story 10: A Job waits for 512 devices when it needs eight](#story-10-a-job-waits-for-512-devices-when-it-needs-eight)
   - [Notes/Constraints/Caveats (Optional)](#notesconstraintscaveats-optional)
   - [Risks and Mitigations](#risks-and-mitigations)
+    - [The cluster creates a separate claim for every Pod](#the-cluster-creates-a-separate-claim-for-every-pod)
 - [Design Details](#design-details)
   - [Configuration API Extension for DRA](#configuration-api-extension-for-dra)
   - [Device Class Resolution and Conflict Prevention](#device-class-resolution-and-conflict-prevention)
@@ -101,11 +103,17 @@ tags, and then generate with `hack/update-toc.sh`.
     - [Limitations](#limitations)
       - [The charge lands on one flavor](#the-charge-lands-on-one-flavor)
       - [A reservation is not bound to the claim that gets created](#a-reservation-is-not-bound-to-the-claim-that-gets-created)
+  - [Quota for PodGroup claims](#quota-for-podgroup-claims)
+    - [API](#api)
+    - [Validation](#validation-3)
+    - [Handling](#handling)
+    - [Interactions](#interactions)
   - [Integration with Admission Fair Sharing](#integration-with-admission-fair-sharing)
   - [MultiKueue Integration](#multikueue-integration)
     - [Prioritized list](#prioritized-list)
   - [Test Plan](#test-plan)
       - [Prerequisite testing updates](#prerequisite-testing-updates)
+    - [PodGroup claim tests](#podgroup-claim-tests)
     - [Unit Tests](#unit-tests)
     - [Integration tests](#integration-tests)
     - [E2E Test](#e2e-test)
@@ -119,6 +127,7 @@ tags, and then generate with `hack/update-toc.sh`.
       - [KueueDRAIntegrationDeviceTaints](#kueuedraintegrationdevicetaints)
       - [KueueDRAIntegrationPrioritizedList](#kueuedraintegrationprioritizedlist)
       - [KueueDRAExcludeDeviceClasses](#kueuedraexcludedeviceclasses)
+      - [KueueDRAIntegrationSharedClaims](#kueuedraintegrationsharedclaims)
     - [Beta](#beta)
       - [KueueDRAIntegration](#kueuedraintegration-1)
       - [KueueDRAIntegrationExtendedResource](#kueuedraintegrationextendedresource-1)
@@ -128,6 +137,7 @@ tags, and then generate with `hack/update-toc.sh`.
       - [KueueDRAIntegrationDeviceTaints](#kueuedraintegrationdevicetaints-1)
       - [KueueDRAIntegrationPrioritizedList](#kueuedraintegrationprioritizedlist-1)
       - [KueueDRAExcludeDeviceClasses](#kueuedraexcludedeviceclasses-1)
+      - [KueueDRAIntegrationSharedClaims](#kueuedraintegrationsharedclaims-1)
     - [GA](#ga)
       - [KueueDRAIntegration](#kueuedraintegration-2)
       - [KueueDRAIntegrationExtendedResource](#kueuedraintegrationextendedresource-2)
@@ -333,6 +343,8 @@ scheduling. This includes:
    `KueueDRAExcludeDeviceClasses`. Kueue does not charge requests for the listed DeviceClasses,
    and does not reject them for their allocation mode or a missing mapping
    ([#18171](https://github.com/kubernetes-sigs/kueue/issues/18171)).
+10. Charging each [PodGroup claim](#quota-for-podgroup-claims) once, even as individual Pods finish
+    ([#14235](https://github.com/kubernetes-sigs/kueue/issues/14235)).
 
 More details are documented in [Design Details](#design-details)
 
@@ -576,6 +588,33 @@ spec:
 
 This story is for `KueueDRADeviceFeasibility`.
 
+#### Story 10: A Job waits for 512 devices when it needs eight
+
+A training Job runs 64 Pods. They all use one claim for eight devices.
+The Job declares the same entry on its PodGroup and Pod template.
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+spec:
+  parallelism: 64
+  completions: 64
+  scheduling:
+    resourceClaims:
+    - name: pool
+      resourceClaimTemplateName: eight-devices
+  template:
+    spec:
+      resourceClaims:
+      - name: pool
+        resourceClaimTemplateName: eight-devices
+```
+
+Currently Kueue counts the template once per Pod.
+With [PodGroup claim accounting](#quota-for-podgroup-claims) enabled, the Job
+should fit its device quota when eight devices are available.
+Finishing one Pod should not release a fraction of the shared claim.
+
 ### Notes/Constraints/Caveats (Optional)
 
 - The `ResourceClaims` and `ResourceClaimTemplates` APIs for DRA in k8s are immutable.
@@ -721,6 +760,27 @@ Mitigation: the list is opt-in and takes exact names, not prefixes. Validation r
 that is also in `deviceClassMappings`. The user documentation says to list only companion
 devices that need no quota, and to check a class's `extendedResourceName` before listing it.
 
+#### The cluster creates a separate claim for every Pod
+
+A Job can retain the sharing declaration even when Kubernetes ignores it.
+Charging eight devices while three Pods each receive eight would let one tenant
+consume 24 devices and delay other tenants.
+Before enabling shared accounting, the administrator must verify that Kubernetes
+and each participating workload controller honor `DRAWorkloadResourceClaims`.
+Use a test workload to check that all Pods reference the same PodGroup-owned claim.
+Leave the feature disabled on clusters with mixed support.
+Replacing a template between reservation and claim creation is a separate risk
+tracked in [#13842](https://github.com/kubernetes-sigs/kueue/issues/13842).
+
+Kueue can release quota before the devices in a shared claim become available.
+On Kubernetes 1.38, the [Job controller](https://github.com/kubernetes/kubernetes/blob/v1.38.0/pkg/controller/job/job_scheduling_manager.go#L140-L147)
+deletes the PodGroup on suspension. A completed Job can retain its PodGroup
+until the Job is deleted. The [ResourceClaim controller](https://github.com/kubernetes/kubernetes/blob/v1.38.0/pkg/controller/resourceclaim/controller.go#L1531-L1580)
+keeps the reservation for that PodGroup while it exists.
+On [Kubernetes 1.37](https://github.com/kubernetes/kubernetes/blob/v1.37.0/pkg/controller/job/job_scheduling_manager.go#L121-L159),
+the PodGroup also survives suspension, so an evicted Job can retain devices.
+In either case, the next admitted Job may have to wait for those devices.
+
 ## Design Details
 
 Feature gates controlling DRA support in Kueue:
@@ -754,6 +814,10 @@ Feature gates controlling DRA support in Kueue:
   per-node device check, for taints published in ResourceSlices and taints applied by
   DeviceTaintRules. Requires `KueueDRADeviceFeasibility`.
   See [Device taints](#device-taints).
+- `KueueDRAIntegrationSharedClaims` (Alpha, disabled by default) requires `KueueDRAIntegration`.
+  It enables shared accounting for new reservations. Existing reservations retain
+  their accounting mode until quota release.
+  See [Quota for PodGroup claims](#quota-for-podgroup-claims).
 
 The following sections will explain the design in detail.
 
@@ -2552,7 +2616,7 @@ predicts, so a cluster running one of them gets a different answer than this che
 | `DRADeviceTaintRules` on Kubernetes 1.35 and 1.36 | admits onto a node whose devices a rule has tainted | Kubernetes 1.37, which serves the rules as `v1` |
 | `DRAFractionalCapacityRange` | charges whole units for a fractional policy | charging in the policy's own units |
 | `DRAOptionalNodeOperations` | never admits: the device is rejected on every node | carrying the node's declared features |
-| `DRAWorkloadResourceClaims` | charges a shared claim once per Pod, and spreads a group its allocation pins to one node | a claim shared by a group; upstream owns placement |
+| `DRAWorkloadResourceClaims` | the per-node check can count the same claim on each Pod and spread Pods that need one node | [Group quota](#quota-for-podgroup-claims) does not establish placement |
 | `DRANodeAllocatableResources` | a domain looks emptier than it is, so it takes more Pods than fit | knowing the device, which Kueue admits without |
 | `DRADeviceBindingConditions` | admits, then waits for the devices to become ready | knowing the device, as above |
 
@@ -2757,6 +2821,145 @@ claim creation can produce a claim that differs from the one charged
 ([#13842](https://github.com/kubernetes-sigs/kueue/issues/13842)). This also holds for `exactly`
 requests today.
 
+### Quota for PodGroup claims
+
+On Kubernetes 1.37, enable `GenericWorkload` and `DRAWorkloadResourceClaims`
+and ensure the API server serves `scheduling.k8s.io/v1beta1` Workloads and PodGroups.
+For a Job, also enable `WorkloadWithJob` in Kubernetes. For a JobSet, enable
+`JobSetWorkloadAwareSchedulingAPI` in the JobSet controller (v0.13.1).
+
+A Kueue Workload owns the charge for one PodGroup.
+Before admission, a suspended Job may have no runtime PodGroup.
+Read `spec.scheduling.resourceClaims` on a Job or the corresponding
+`spec.scheduling.replicatedJobs[].job.resourceClaims` on a JobSet.
+Check the controller owner UID and match the PodSet's count and claim references
+against the owner. The group identity is scoped to that owner and reservation.
+
+Match each Pod claim to a group entry by `name`, `resourceClaimName` and
+`resourceClaimTemplateName`, following [KEP-5729](https://github.com/kubernetes/enhancements/issues/5729).
+A matching entry contributes once to the group.
+An unmatched Pod entry contributes once per Pod.
+Two entries with different names generate two claims even if they use the same template.
+Two Workloads using the same template each pay for their own group.
+
+#### API
+
+In `kueue.x-k8s.io/v1beta2`, record which Pod claims are shared in the Workload spec.
+Each name refers to an entry in the same PodSet's `template.spec.resourceClaims`,
+which already records the template reference. An empty set means all claims are
+charged per Pod.
+
+```go
+type PodSet struct {
+    // Existing fields omitted.
+
+    // sharedResourceClaimNames lists the Pod claims charged once per PodGroup.
+    // +listType=set
+    // +optional
+    SharedResourceClaimNames []string `json:"sharedResourceClaimNames,omitempty"`
+}
+```
+
+Keep `resourceUsage` as the total reserved at admission.
+Record the shared portion in the same status update so a new leader can recover
+the charge even if the template has been deleted or replaced under the same name.
+
+```go
+type PodSetAssignment struct {
+    // Existing fields omitted.
+
+    // sharedResourceUsage is the part of resourceUsage charged once for the group.
+    // If absent, all usage scales with the Pod count.
+    // +kubebuilder:validation:MaxItems=256
+    // +listType=map
+    // +listMapKey=name
+    // +optional
+    SharedResourceUsage []SharedResourceUsage `json:"sharedResourceUsage,omitempty"`
+}
+
+type SharedResourceUsage struct {
+    // name identifies the logical resource in resourceUsage.
+    // +required
+    Name corev1.ResourceName `json:"name,omitempty"`
+
+    // quantity is the sum of the group's charges for this resource.
+    // +required
+    Quantity resource.Quantity `json:"quantity,omitempty"`
+}
+```
+
+#### Validation
+
+- Require explicit opt-in for new shared reservations. Enabling `AllAlpha` alone
+  cannot confirm cluster support. With the gate off, new reservations use per-Pod accounting.
+- Alpha supports a Job or a JobSet with one ReplicatedJob and one replica.
+  Require one directly owned Workload, one fixed-size PodSet and one PodGroup.
+  Reject ambiguous ownership, unmatched group entries and direct ResourceClaim references.
+  Accept only template-generated group claims with count-based `exactly` requests.
+- Before charging a claim once, verify that the recorded names exactly match the
+  owner's shared entries using the name and template checks above. A Workload
+  cannot opt into a lower charge by supplying names on its own.
+- Only the scheduler writes the shared portion. It is immutable for the reservation.
+  Require a positive admission count, a unique resource name with an assigned
+  flavor and a positive whole quantity no greater than the total for that resource.
+  On every update while quota is reserved, including status updates, the Workload
+  webhook subtracts the recorded shared portion before checking divisibility by
+  the admitted Pod count. This check applies even with `KueueDRAIntegrationSharedClaims` off.
+
+#### Handling
+
+When creating a Workload, Kueue records the shared claim names from the owner
+and uses that set to calculate quota. Before resuming the owner, Kueue compares
+the recorded set with the current declaration, alongside the Pod template and
+count. Comparing totals alone would miss a switch between two equal-cost claims.
+
+A suspended JobSet can change its sharing declaration without changing the Pod
+template or count. On a mismatch, Kueue updates an unreserved Workload in place.
+If quota is already reserved, Kueue deletes the stale Workload and creates a
+replacement on a subsequent reconciliation. The JobSet stays suspended until
+the replacement is admitted. If the JobSet changes after the comparison, the
+resource version check on the resume patch forces Kueue to retry.
+
+1. Before queueing, separate group and per-Pod charges for each logical resource.
+   Include both in scheduling equivalence checks.
+   If the group cannot be resolved or the combination is unsupported, keep the Workload
+   out of the queue with `QuotaReserved=False`, `Requeued=False` and a warning event
+   identifying the offending claim or configuration. Retry on input changes.
+   A transient read error retries reconciliation without assuming a per-Pod charge.
+2. Multiply the per-Pod charge by the number of Pods still counted and add the
+   group charge once. Reserve both together. Repeated reconciliation and claim
+   order must give the same result. Aggregate by logical resource after matching
+   the entries, and write only nonzero shared quantities in resource name order.
+3. On reclaim or cache rebuild, derive the per-Pod charge from the recorded
+   total, shared portion and positive admission count.
+   Divide the total minus the shared portion by that count.
+   For 64 Pods using one device each
+   plus eight shared devices, the reservation starts at 72. When 32 Pods become
+   reclaimable, usage falls to 40. Keep the last eight until the reservation is released.
+4. A gate change alone must preserve existing reservations. For a shared reservation,
+   keep comparing the recorded names with the owner's current declaration even
+   when the gate is off. For an existing per-Pod reservation, ignore the new field
+   during comparison until quota release. Recompute on readmission.
+   Before downgrading to a version that cannot read the new fields, disable new
+   shared reservations and drain the existing ones. During upgrade, keep the gate
+   off until the CRD and all managers support both fields.
+
+#### Interactions
+
+| Feature | Behavior for a shared claim in Alpha |
+|---|---|
+| Fair Sharing and Admission Fair Sharing | Use the same logical resource totals as quota accounting. |
+| WaitForPodsReady and whole-Workload preemption | Keep the group charge through eviction until quota release. |
+| TAS and DRA device feasibility | Reject both explicit TAS requests and implicit TAS in a TAS-only ClusterQueue before reserving quota. Per-node checks cannot model one allocation across Pods. |
+| MultiKueue and ProvisioningRequest | Reject dispatch or provisioning for a shared claim until the target can honor the same scope. |
+| Partial admission, partial preemption, elastic Workload slices and Concurrent Admission | Reject these combinations because they can split or duplicate the charge. |
+| Capacity, counters and `firstAvailable` | Reject these requests on group entries. Per-Pod entries keep their existing valuation. |
+
+Keep the existing exclusions for admin access and excluded DeviceClasses.
+Other Job integrations keep their existing accounting until they provide the
+[controller declaration](https://github.com/kubernetes-sigs/kueue/issues/13707)
+and a unique [group mapping](https://github.com/kubernetes-sigs/kueue/issues/14201).
+
 ### Integration with Admission Fair Sharing
 
 DRA logical resources participate in Admission Fair Sharing (AFS) when both DRA and AFS are enabled.
@@ -2833,6 +3036,37 @@ to implement this enhancement.
 Based on reviewers feedback describe what additional tests need to be added prior
 implementing this enhancement to ensure the enhancements have also solid foundations.
 -->
+
+#### PodGroup claim tests
+
+- Unit and property tests permute claim entries, repeat reconciliation and vary Pod
+  counts. Check exact matching, two names on one template and duplicate resource rejection.
+  Switching which of two equal-cost claims is shared must invalidate the match.
+- Integration tests cover both integrations, gate on and off, unsupported combinations
+  and recovery from missing templates. Check 8 versus 512 and two groups charged 16.
+  Test partial reclaim from 72 to 40 with a Job. For a single-replica JobSet,
+  verify that finishing some Pods releases no quota before the child Job succeeds.
+- For a suspended 64-Pod JobSet, remove the shared entry while leaving the Pod
+  template unchanged. Before reservation, verify an in-place update. Repeat with
+  an admission check holding an eight-device reservation. Completing the old check
+  must not resume the JobSet. Verify release of the old reservation and a replacement
+  Workload requesting 512 devices.
+- Toggle the gate with a reservation in each mode. Verify that the reservation
+  survives the toggle and that removing a shared entry still prevents stale admission.
+  With the gate off, update the status of a Workload holding 72 devices for 64 Pods.
+  The webhook must accept the update because subtracting the eight shared devices leaves 64.
+- Verify that a shared claim gets no reservation with an explicit topology request
+  or in a TAS-only ClusterQueue without a topology request.
+- Add a dedicated variant of `test-e2e-dra-baseline` for shared claims. Keep the DRA
+  example driver and CDI configuration. Generate one kind configuration with both
+  `resource.k8s.io/v1` and `scheduling.k8s.io/v1beta1` enabled in the same API server
+  runtime configuration. Enable `GenericWorkload`, `WorkloadWithJob` and
+  `DRAWorkloadResourceClaims` in Kubernetes, `JobSetWorkloadAwareSchedulingAPI` in
+  JobSet, and both `KueueDRAIntegration` and `KueueDRAIntegrationSharedClaims` in Kueue.
+  Verify that all Pods reference one claim. Replace the template after allocation
+  and restart Kueue. Compare the old and new claims with queue usage through
+  eviction, quota release and readmission. After Job completion, check the claim
+  and queue usage separately before and after deleting the Job.
 
 #### Unit Tests
 
@@ -3079,6 +3313,14 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
   `All` Pods on a node than will run, and preemption does not free a victim's devices
 - unit and integration tests
 
+##### KueueDRAIntegrationSharedClaims
+
+- The gate defaults to off and documentation includes a cluster compatibility check.
+- The [WAS concepts page](../../site/content/en/docs/concepts/workload_aware_scheduling.md)
+  has a section explaining when Kueue reads shared claim declarations from
+  `spec.scheduling` for Jobs and JobSets and how it counts them.
+- The [PodGroup claim tests](#podgroup-claim-tests) pass for each applicable integration.
+
 #### Beta
 
 ##### KueueDRAIntegration
@@ -3221,6 +3463,13 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
   ClusterQueue that uses the scheduler library's assignment planner
 - e2e tests covering a Pod with an `allocationMode: All` claim on a listed class next to a
   charged device
+
+##### KueueDRAIntegrationSharedClaims
+
+- Kueue can verify effective group sharing before reservation without an administrator assertion.
+- Each integration that declares group claims supplies an unambiguous mapping or rejects them.
+- Upgrade, downgrade and template replacement tests cover existing reservations.
+- All reported accounting bugs are fixed before the gate defaults to on.
 
 #### GA
 
