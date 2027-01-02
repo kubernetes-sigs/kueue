@@ -216,13 +216,11 @@ func (w *LeaderWorkerSetWrapper) Replicas(n int32) *LeaderWorkerSetWrapper {
 	return w
 }
 
-// StatusReplicas sets the number of replicas in the status of the LeaderWorkerSet.
 func (w *LeaderWorkerSetWrapper) StatusReplicas(n int32) *LeaderWorkerSetWrapper {
 	w.Status.Replicas = n
 	return w
 }
 
-// UpdatedReplicas sets the number of updated replicas of the LeaderWorkerSet.
 func (w *LeaderWorkerSetWrapper) UpdatedReplicas(n int32) *LeaderWorkerSetWrapper {
 	w.Status.UpdatedReplicas = n
 	return w
@@ -358,21 +356,11 @@ func (w *LeaderWorkerSetWrapper) Partition(partition int32) *LeaderWorkerSetWrap
 	return w
 }
 
-// MaxSurge sets the rolling update maxSurge of the LeaderWorkerSet.
 func (w *LeaderWorkerSetWrapper) MaxSurge(maxSurge intstr.IntOrString) *LeaderWorkerSetWrapper {
 	if w.Spec.RolloutStrategy.RollingUpdateConfiguration == nil {
 		w.Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkersetv1.RollingUpdateConfiguration{}
 	}
 	w.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxSurge = maxSurge
-	return w
-}
-
-// MaxUnavailable sets the rolling update maxUnavailable of the LeaderWorkerSet.
-func (w *LeaderWorkerSetWrapper) MaxUnavailable(maxUnavailable intstr.IntOrString) *LeaderWorkerSetWrapper {
-	if w.Spec.RolloutStrategy.RollingUpdateConfiguration == nil {
-		w.Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkersetv1.RollingUpdateConfiguration{}
-	}
-	w.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable = maxUnavailable
 	return w
 }
 

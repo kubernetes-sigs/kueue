@@ -77,7 +77,6 @@ func MakeStatefulSet(name, ns string) *StatefulSetWrapper {
 	}}
 }
 
-// Clone returns a deep copy of the StatefulSetWrapper.
 func (ss *StatefulSetWrapper) Clone() *StatefulSetWrapper {
 	return &StatefulSetWrapper{StatefulSet: *ss.DeepCopy()}
 }
@@ -213,13 +212,6 @@ func (ss *StatefulSetWrapper) ReadyReplicas(r int32) *StatefulSetWrapper {
 	return ss
 }
 
-// Partition sets the rolling update partition of the StatefulSet.
-func (ss *StatefulSetWrapper) Partition(partition int32) *StatefulSetWrapper {
-	ss.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition}
-	return ss
-}
-
-// Generation sets the generation of the StatefulSet.
 func (ss *StatefulSetWrapper) Generation(generation int64) *StatefulSetWrapper {
 	ss.ObjectMeta.Generation = generation
 	return ss

@@ -147,21 +147,15 @@ func (r *Reconciler) managedRequests(ctx context.Context, obj client.Object) []r
 	return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(obj)}}
 }
 
-// statefulSetPredicate passes updates that change the generation, such as a new number of
-// replicas or a new partition. Owns drops the worker StatefulSets, because leader Pods
-// control them.
-//
-// Creation and deletion are ignored: the LeaderWorkerSet controller recreates a deleted
-// leader StatefulSet with spec.replicas groups, and a reconcile before the new one owns
-// the Pods would ungate them.
+// statefulSetPredicate ignores creation and deletion: a reconcile while the leader
+// StatefulSet is being recreated would ungate Pods without quota.
 var statefulSetPredicate = predicate.Funcs{
 	CreateFunc:  func(event.CreateEvent) bool { return false },
 	DeleteFunc:  func(event.DeleteEvent) bool { return false },
 	GenericFunc: func(event.GenericEvent) bool { return false },
 	UpdateFunc: func(e event.UpdateEvent) bool {
 		sts, ok := e.ObjectNew.(*appsv1.StatefulSet)
-		// Without the annotation, Kueue does not manage the LeaderWorkerSet, and Reconcile
-		// would create Workloads for it.
+		// Skip a LeaderWorkerSet that this integration does not manage
 		return ok && sts.Spec.Template.Annotations[podconstants.SuspendedByParentAnnotation] == FrameworkName &&
 			sts.Generation != e.ObjectOld.GetGeneration()
 	},
@@ -296,7 +290,7 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkerse
 // filterWorkloads compares the desired state of a LeaderWorkerSet with existing workloads,
 // determining which workloads need to be created, updated, or deleted.
 //
-// It accepts a LeaderWorkerSet, the result of groupCount and a slice of existing Workload objects as input and returns:
+// It accepts a LeaderWorkerSet, the number of groups that need a Workload and a slice of existing Workload objects as input and returns:
 // 1. A slice of workloads to be created (with name and index)
 // 2. A slice of workloads that may require updates
 // 3. A slice of Workload pointers to be deleted
@@ -325,10 +319,7 @@ func (r *Reconciler) filterWorkloads(lws *leaderworkersetv1.LeaderWorkerSet, gro
 	return toCreate, toUpdate, slices.Collect(maps.Values(toDelete))
 }
 
-// groupCount returns how many groups need a Workload. It can exceed spec.replicas,
-// because the LeaderWorkerSet controller adds surge groups for a rolling update, and
-// removes them, or the groups above a lowered spec.replicas, only once enough of the
-// remaining groups are updated and Ready.
+// groupCount returns the number of groups that need a Workload, including surge groups.
 func (r *Reconciler) groupCount(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, statefulSets []appsv1.StatefulSet, workloads []kueue.Workload) (int32, error) {
 	replicas := ptr.Deref(lws.Spec.Replicas, defaultLeaderWorkerSetReplicas)
 
@@ -337,10 +328,9 @@ func (r *Reconciler) groupCount(ctx context.Context, lws *leaderworkersetv1.Lead
 		return 0, err
 	}
 	if multiKueue {
-		// On a manager cluster the Pods stay gated and never become Ready, so the leader
-		// StatefulSet can keep its surge groups forever. Count them only until
-		// status.updatedReplicas reaches spec.replicas. After a scale-down, status.replicas
-		// lags behind spec.replicas, so it counts only during a rolling update.
+		// On a MultiKueue manager the Pods stay gated and never become Ready, so the leader
+		// StatefulSet can keep extra groups forever. Count them only during a rolling update,
+		// until status.updatedReplicas reaches spec.replicas.
 		// TODO(#21724): follow the rolling update on the worker cluster instead, and remove
 		// isRollingUpdateWithSurge.
 		if lws.Status.Replicas > replicas {
@@ -357,45 +347,17 @@ func (r *Reconciler) groupCount(ctx context.Context, lws *leaderworkersetv1.Lead
 
 	// The worker StatefulSets have the same label, but leader Pods control them.
 	i := slices.IndexFunc(statefulSets, func(sts appsv1.StatefulSet) bool { return metav1.IsControlledBy(&sts, lws) })
-	// A LeaderWorkerSet with zero replicas keeps no extra groups.
 	if replicas == 0 || i < 0 {
 		return replicas, nil
 	}
-	leaderSts := &statefulSets[i]
-	// While the LeaderWorkerSet controller still lowers the partition, it can need the extra
-	// groups to be Ready. After that, it only keeps them until enough of the remaining
-	// groups are Ready. If one of those has no quota, release all extra groups: it may be
-	// waiting for their quota or, after a waitForPodsReady eviction, need their nodes.
-	if leaderStatefulSetPartition(leaderSts) <= rollingUpdatePartition((*LeaderWorkerSet)(lws)) && !allGroupsHaveQuota(lws, replicas, workloads) {
-		return replicas, nil
+	stsReplicas := ptr.Deref(statefulSets[i].Spec.Replicas, 1)
+	// No webhook validates the replicas of the leader StatefulSet.
+	if err := validateLeaderWorkerSetReplicaCount(stsReplicas); err != nil {
+		return 0, fmt.Errorf("leader StatefulSet %s: %w", klog.KObj(&statefulSets[i]), err)
 	}
-	// The webhook limits only the replicas of the LeaderWorkerSet.
-	stsReplicas := min(ptr.Deref(leaderSts.Spec.Replicas, 1), maxLeaderWorkerSetReplicas)
 	return max(replicas, stsReplicas), nil
 }
 
-// leaderStatefulSetPartition returns the partition that the LeaderWorkerSet controller
-// lowers step by step during a rolling update, down to the one of the LeaderWorkerSet.
-func leaderStatefulSetPartition(sts *appsv1.StatefulSet) int32 {
-	if sts.Spec.UpdateStrategy.RollingUpdate == nil {
-		return 0
-	}
-	return ptr.Deref(sts.Spec.UpdateStrategy.RollingUpdate.Partition, 0)
-}
-
-// allGroupsHaveQuota reports whether each of the first replicas groups has a quota reservation.
-func allGroupsHaveQuota(lws *leaderworkersetv1.LeaderWorkerSet, replicas int32, workloads []kueue.Workload) bool {
-	workloadsByName := utilslices.ToRefMap(workloads, func(wl *kueue.Workload) string { return wl.Name })
-	for i := range replicas {
-		wl, found := workloadsByName[GetWorkloadName(GetOwnerUID(lws), lws.Name, fmt.Sprint(i))]
-		if !found || !workload.HasQuotaReservation(wl) {
-			return false
-		}
-	}
-	return true
-}
-
-// isDispatchedByMultiKueue reports whether MultiKueue runs the groups on a worker cluster.
 func (r *Reconciler) isDispatchedByMultiKueue(ctx context.Context, workloads []kueue.Workload) (bool, error) {
 	for i := range workloads {
 		skip, err := admissioncheck.ShouldSkipLocalExecution(ctx, r.client, &workloads[i])

@@ -84,23 +84,15 @@ The unit of scaling is a LWS group. By changing the number of `replicas` in the 
 or delete entire groups of Pods. As a result of scale up the newly created group of Pods is
 suspended by a scheduling gate, until the corresponding Workload is admitted.
 
-LeaderWorkerSet can keep some of the scaled-down groups, with their quota, until enough of the
-remaining groups are updated and Ready, for example when you set
-`rolloutStrategy.rollingUpdateConfiguration.maxSurge`. Kueue can delete their Pods earlier, see
-[Pods of Ready extra groups are deleted](#pods-of-ready-extra-groups-are-deleted).
+LeaderWorkerSet can run more groups than `replicas`, for example during a rolling update with
+`maxSurge > 0`, or for a while after a scale-down. Each extra group needs its own quota until
+LeaderWorkerSet removes it. If this takes too long, see
+[Rolling update or scale-down does not finish](#rolling-update-or-scale-down-does-not-finish).
 
 ### d. Updating the Pod templates
 
 While Kueue manages a LeaderWorkerSet, it rejects changes to the fields of the Pod templates
 that affect admission, such as the resource requests, the `nodeSelector` or the `affinity`.
-
-When `rolloutStrategy.rollingUpdateConfiguration.maxSurge` is above zero, LeaderWorkerSet can add
-extra groups during a rolling update. Each of them needs its own Workload, and quota in addition to
-the quota of the existing groups. With `maxUnavailable: 0`, LeaderWorkerSet replaces a Ready group
-only after an extra group is admitted and Ready, so the rolling update waits until there is enough
-quota for an extra group. With a `partition` above zero, the extra groups can stay, and keep their
-quota, until you lower the `partition`. Kueue can delete their Pods earlier, see
-[Pods of Ready extra groups are deleted](#pods-of-ready-extra-groups-are-deleted).
 
 Since Kueue v0.21, you can add `tolerations` to the Pod templates, for example to tolerate a new node taint.
 Existing tolerations cannot be removed or changed, because the new Pods could then fail to run
@@ -250,34 +242,30 @@ Check [MultiKueue](/docs/tasks/run/multikueue/leaderworkerset) for details on ru
 
 For general troubleshooting guidance, see the [Kueue troubleshooting guide](/docs/tasks/troubleshooting).
 
-### Pods of Ready extra groups are deleted
+### Rolling update or scale-down does not finish
 
-LeaderWorkerSet can keep extra groups above `replicas`: the groups that it adds for a rolling
-update with `maxSurge`, and scaled-down groups that it has not removed yet. When one of the other
-groups has no quota, Kueue can delete the Workloads and the Pods of all extra groups, even if the
-Pods are Ready, because that group may need their quota or their nodes. The Pods are created again,
-but stay gated. When all the other groups have quota, Kueue creates new Workloads for the extra
-groups that LeaderWorkerSet still keeps.
+With `maxSurge > 0`, LeaderWorkerSet can run extra groups (index `replicas` or higher). It keeps
+them, with their quota, until enough of the regular groups are updated and Ready. If a group is
+stuck, the update or scale-down may not finish. Common causes are:
 
-To find the group without quota, list the Workloads. Their names contain the name of the
+- The group waits for quota. Add quota, or make LeaderWorkerSet remove the extra groups: set
+  `maxSurge: 0` and `maxUnavailable > 0`. If an extra group stays, raise `maxUnavailable`. This can
+  stop Ready groups, and other Workloads in the queue can take the quota first. With `replicas: 1`,
+  it can leave no group Ready.
+- [`waitForPodsReady`](/docs/tasks/manage/setup_wait_for_pods_ready), which is on by default, evicts
+  the group again and again, for example when an extra group uses the node that it needs. Fix what
+  keeps the group from becoming Ready, for example by adding a node. If Kueue
+  [deactivated](/docs/concepts/workload/#active) its Workload (`backoffLimitCount` in the Kueue
+  configuration), also set `spec.active` of that Workload to `true`.
+- The group is below the `partition`, so LeaderWorkerSet does not update it. Lower the `partition`
+  to 0.
+
+To find a group without quota, list the Workloads. Their names contain the name of the
 LeaderWorkerSet and the index of the group. `RESERVED IN` is empty for a Workload without quota:
 
 ```shell
 kubectl -n <namespace> get workloads.kueue.x-k8s.io
 ```
-
-A group has no quota while its Workload waits in the queue, for example after a preemption. After
-an eviction by [`waitForPodsReady`](/docs/tasks/manage/setup_wait_for_pods_ready), which is on by
-default, the Workload also waits for the
-[requeuing backoff](/docs/tasks/manage/setup_wait_for_pods_ready/#requeuing-strategy), even if the
-ClusterQueue has free quota. By default, this backoff is 1 minute at first and grows to 1 hour.
-Each further eviction of that group can delete the extra groups again. With `replicas: 1`, no group
-is Ready during that time.
-
-To end this, fix the group that does not become Ready, or add quota if the group waits for quota.
-After an eviction by `waitForPodsReady`, the group still waits for the rest of its backoff. If Kueue
-[deactivated](/docs/concepts/workload/#active) its Workload (`backoffLimitCount` in the Kueue
-configuration), also set `spec.active` of that Workload to `true`.
 
 ### Long LeaderWorkerSet names
 

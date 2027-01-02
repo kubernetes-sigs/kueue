@@ -105,29 +105,15 @@ func TestReconciler(t *testing.T) {
 	oversizedMessage := fmt.Sprintf("Failed to create Workload: %v", oversizedForbiddenWorkloadCreateErr)
 	truncatedOversizedMessage := oversizedMessage[:maxEventMessageLength-len(truncatedMessageSuffix)] + truncatedMessageSuffix
 
+	leaderSts := statefulset.MakeStatefulSet(testLWS, testNS).
+		Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+		OwnerReference(testLWS, gvk)
 	groupWorkload := utiltestingapi.MakeWorkload("", testNS).
 		OwnerReference(gvk, testLWS, testLWS).
-		Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
-		Finalizers(kueue.ResourceInUseFinalizerName).
-		PodSets(
-			*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-				RestartPolicy("").
-				Image(utiltestingjobs.TestDefaultContainerImage).
-				Obj()).
-		Priority(0)
-	createdGroupWorkload := groupWorkload.Clone().
-		JobUID(testLWS).
-		Annotation(constants.JobOwnerGVKAnnotation, gvk.String()).
-		Annotation(constants.JobOwnerNameAnnotation, testLWS).
-		PodSets(
-			*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-				RestartPolicy("").
-				Image(utiltestingjobs.TestDefaultContainerImage).
-				PodIndexLabel(new(leaderworkersetv1.WorkerIndexLabelKey)).
-				Obj())
-	groupAdmission := utiltestingapi.MakeAdmission("cq").
-		PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Obj()).
-		Obj()
+		Finalizers(kueue.ResourceInUseFinalizerName)
+	reservedGroupWorkload := groupWorkload.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now)
+	multiKueueGroupWorkload := reservedGroupWorkload.Clone().
+		AdmissionCheck(kueue.AdmissionCheckState{Name: "multikueue", State: kueue.CheckStateReady})
 
 	cases := map[string]struct {
 		featureGates            map[featuregate.Feature]bool
@@ -143,8 +129,8 @@ func TestReconciler(t *testing.T) {
 		// that has not seen an earlier create would.
 		staleWorkloadCache bool
 		workloadCreateErr  error
-		// workloadDeleteErr is returned after the Workload is deleted, as if another
-		// reconcile had deleted it first.
+		// workloadDeleteErr is returned after the delete, as for a Workload that is
+		// already deleted but still in the cache.
 		workloadDeleteErr    error
 		wantLeaderWorkerSets []leaderworkersetv1.LeaderWorkerSet
 		wantWorkloads        []kueue.Workload
@@ -1671,9 +1657,7 @@ func TestReconciler(t *testing.T) {
 					Obj(),
 			},
 		},
-		// Simulates a scale-down (spec.Replicas=1) while status.Replicas=2 hasn't caught up yet.
-		// During scale-down, the LWS controller updates status.Replicas asynchronously, so
-		// there is a window where status.Replicas > spec.Replicas.
+		// status.replicas can still be 2 after the LWS controller scaled the StatefulSet down to 1.
 		"should delete excess workload on scale down with maxSurge configured but no active rolling update": {
 			leaderWorkerSet: func() *leaderworkersetv1.LeaderWorkerSet {
 				lws := leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Replicas(1).Obj()
@@ -1694,11 +1678,7 @@ func TestReconciler(t *testing.T) {
 				return []leaderworkersetv1.LeaderWorkerSet{*lws}
 			}(),
 			statefulSets: []appsv1.StatefulSet{
-				*statefulset.MakeStatefulSet(testLWS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					OwnerReference(testLWS, gvk).
-					Replicas(1).Partition(0).StatusReplicas(2).
-					Obj(),
+				*leaderSts.Clone().Replicas(1).Obj(),
 			},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "0"), testNS).
@@ -1738,299 +1718,148 @@ func TestReconciler(t *testing.T) {
 					Obj(),
 			},
 		},
-		"should keep surge workloads during active rolling update with maxSurge": {
-			leaderWorkerSet: func() *leaderworkersetv1.LeaderWorkerSet {
-				lws := leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Replicas(2).Obj()
-				lws.Status.Replicas = 3
-				lws.Status.UpdatedReplicas = 1
-				lws.Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkersetv1.RollingUpdateConfiguration{
-					MaxSurge: intstr.FromInt32(1),
-				}
-				return lws
-			}(),
-			wantLeaderWorkerSets: func() []leaderworkersetv1.LeaderWorkerSet {
-				lws := leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Replicas(2).Obj()
-				lws.Status.Replicas = 3
-				lws.Status.UpdatedReplicas = 1
-				lws.Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkersetv1.RollingUpdateConfiguration{
-					MaxSurge: intstr.FromInt32(1),
-				}
-				return []leaderworkersetv1.LeaderWorkerSet{*lws}
-			}(),
-			statefulSets: []appsv1.StatefulSet{
-				*statefulset.MakeStatefulSet(testLWS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					OwnerReference(testLWS, gvk).
-					Replicas(3).Partition(2).StatusReplicas(3).
-					Obj(),
-			},
-			workloads: []kueue.Workload{
-				*utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "0"), testNS).
-					OwnerReference(gvk, testLWS, testLWS).
-					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
-					Finalizers(kueue.ResourceInUseFinalizerName).
-					PodSets(
-						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-							RestartPolicy("").
-							Image(utiltestingjobs.TestDefaultContainerImage).
-							Obj()).
-					Priority(0).
-					Obj(),
-				*utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "1"), testNS).
-					OwnerReference(gvk, testLWS, testLWS).
-					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
-					Finalizers(kueue.ResourceInUseFinalizerName).
-					PodSets(
-						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-							RestartPolicy("").
-							Image(utiltestingjobs.TestDefaultContainerImage).
-							Obj()).
-					Priority(0).
-					Obj(),
-				*utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "2"), testNS).
-					OwnerReference(gvk, testLWS, testLWS).
-					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
-					Finalizers(kueue.ResourceInUseFinalizerName).
-					PodSets(
-						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-							RestartPolicy("").
-							Image(utiltestingjobs.TestDefaultContainerImage).
-							Obj()).
-					Priority(0).
-					Obj(),
-			},
-			wantWorkloads: []kueue.Workload{
-				*utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "0"), testNS).
-					OwnerReference(gvk, testLWS, testLWS).
-					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
-					Finalizers(kueue.ResourceInUseFinalizerName).
-					PodSets(
-						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-							RestartPolicy("").
-							Image(utiltestingjobs.TestDefaultContainerImage).
-							Obj()).
-					Priority(0).
-					Obj(),
-				*utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "1"), testNS).
-					OwnerReference(gvk, testLWS, testLWS).
-					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
-					Finalizers(kueue.ResourceInUseFinalizerName).
-					PodSets(
-						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-							RestartPolicy("").
-							Image(utiltestingjobs.TestDefaultContainerImage).
-							Obj()).
-					Priority(0).
-					Obj(),
-				*utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "2"), testNS).
-					OwnerReference(gvk, testLWS, testLWS).
-					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
-					Finalizers(kueue.ResourceInUseFinalizerName).
-					PodSets(
-						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-							RestartPolicy("").
-							Image(utiltestingjobs.TestDefaultContainerImage).
-							Obj()).
-					Priority(0).
-					Obj(),
-			},
-		},
-		// The LWS controller keeps group 2 until group 1 is Ready, and group 1 needs the quota of group 2.
-		"should delete excess workload on scale down when a remaining group waits for quota": {
-			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
-				Replicas(2).Partition(1).MaxUnavailable(intstr.FromInt32(1)).MaxSurge(intstr.FromInt32(1)).StatusReplicas(3).UpdatedReplicas(2).Obj(),
-			statefulSets: []appsv1.StatefulSet{
-				*statefulset.MakeStatefulSet(testLWS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					OwnerReference(testLWS, gvk).
-					Replicas(3).Partition(1).StatusReplicas(3).
-					Obj(),
-			},
-			workloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).Obj(),
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).Obj(),
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "2")).ReserveQuotaAt(groupAdmission, now).Obj(),
-			},
-			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
-				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
-					Replicas(2).Partition(1).MaxUnavailable(intstr.FromInt32(1)).MaxSurge(intstr.FromInt32(1)).StatusReplicas(3).UpdatedReplicas(2).Obj(),
-			},
-			wantWorkloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).Obj(),
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).Obj(),
-			},
-		},
-		"should delete all workloads on scale down to zero while the leader StatefulSet still has replicas": {
-			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
-				Replicas(0).MaxSurge(intstr.FromInt32(1)).StatusReplicas(1).UpdatedReplicas(1).Obj(),
-			statefulSets: []appsv1.StatefulSet{
-				*statefulset.MakeStatefulSet(testLWS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					OwnerReference(testLWS, gvk).
-					Replicas(1).Partition(0).StatusReplicas(1).
-					Obj(),
-			},
-			workloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).Obj(),
-			},
-			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
-				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
-					Replicas(0).MaxSurge(intstr.FromInt32(1)).StatusReplicas(1).UpdatedReplicas(1).Obj(),
-			},
-		},
-		"should keep workloads on scale up before the leader StatefulSet is scaled up": {
-			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
-				Replicas(2).StatusReplicas(1).UpdatedReplicas(1).Obj(),
-			statefulSets: []appsv1.StatefulSet{
-				*statefulset.MakeStatefulSet(testLWS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					OwnerReference(testLWS, gvk).
-					Replicas(1).Partition(0).StatusReplicas(1).
-					Obj(),
-			},
-			workloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).Obj(),
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).ReserveQuotaAt(groupAdmission, now).Obj(),
-			},
-			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
-				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
-					Replicas(2).StatusReplicas(1).UpdatedReplicas(1).Obj(),
-			},
-			wantWorkloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).Obj(),
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).ReserveQuotaAt(groupAdmission, now).Obj(),
-			},
-		},
-		// The surge Workload was deleted while group 0 had no quota. status.updatedReplicas counts both groups,
-		// although neither is Ready.
-		"should create surge workload again when updatedReplicas has reached spec.replicas during a rolling update": {
+		// The surge group can be the only Ready one.
+		"should keep surge workload while a regular group waits for quota": {
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
 				Replicas(1).MaxSurge(intstr.FromInt32(1)).StatusReplicas(2).UpdatedReplicas(2).Obj(),
 			statefulSets: []appsv1.StatefulSet{
-				*statefulset.MakeStatefulSet(testLWS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					OwnerReference(testLWS, gvk).
-					Replicas(2).Partition(0).StatusReplicas(2).
-					Obj(),
+				*leaderSts.Clone().Replicas(2).Obj(),
 			},
 			workloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).Obj(),
+				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
+				*reservedGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).Obj(),
 			},
 			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
 				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
 					Replicas(1).MaxSurge(intstr.FromInt32(1)).StatusReplicas(2).UpdatedReplicas(2).Obj(),
 			},
 			wantWorkloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).Obj(),
-				*createdGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).
-					Annotation(constants.ComponentWorkloadIndexAnnotation, "1").Obj(),
-			},
-			wantEvents: []utiltesting.EventRecord{
-				{
-					Key:       types.NamespacedName{Name: testLWS, Namespace: testNS},
-					EventType: corev1.EventTypeNormal,
-					Reason:    jobframework.ReasonCreatedWorkload,
-					Message:   fmt.Sprintf("Created Workload: %s/%s", testNS, GetWorkloadName(testLWS, testLWS, "1")),
-				},
+				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
+				*reservedGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).Obj(),
 			},
 		},
-		// Group 1 lost its quota, so its leader Pod is gone and status.replicas does not count it.
-		"should keep surge workload when status.replicas dips during a rolling update": {
+		// status.updatedReplicas also counts surge groups and groups that are not Ready.
+		"should keep surge workload without quota when updatedReplicas has reached spec.replicas during a rolling update": {
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
-				Replicas(2).MaxSurge(intstr.FromInt32(1)).StatusReplicas(2).UpdatedReplicas(1).Obj(),
+				Replicas(1).MaxSurge(intstr.FromInt32(1)).StatusReplicas(2).UpdatedReplicas(2).Obj(),
 			statefulSets: []appsv1.StatefulSet{
-				*statefulset.MakeStatefulSet(testLWS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					OwnerReference(testLWS, gvk).
-					Replicas(3).Partition(2).StatusReplicas(2).
-					Obj(),
+				*leaderSts.Clone().Replicas(2).Obj(),
 			},
 			workloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).Obj(),
+				*reservedGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
 				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).Obj(),
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "2")).ReserveQuotaAt(groupAdmission, now).Obj(),
 			},
 			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
 				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
-					Replicas(2).MaxSurge(intstr.FromInt32(1)).StatusReplicas(2).UpdatedReplicas(1).Obj(),
+					Replicas(1).MaxSurge(intstr.FromInt32(1)).StatusReplicas(2).UpdatedReplicas(2).Obj(),
 			},
 			wantWorkloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).Obj(),
+				*reservedGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
 				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).Obj(),
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "2")).ReserveQuotaAt(groupAdmission, now).Obj(),
 			},
 		},
-		"should create surge workload on a MultiKueue manager while updatedReplicas is below spec.replicas": {
-			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
-				Replicas(2).MaxSurge(intstr.FromString("50%")).StatusReplicas(3).UpdatedReplicas(1).Obj(),
+		"should delete all workloads on scale down to zero while the leader StatefulSet still has replicas": {
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Replicas(0).Obj(),
 			statefulSets: []appsv1.StatefulSet{
-				*statefulset.MakeStatefulSet(testLWS, testNS).
+				*leaderSts.Clone().Replicas(1).Obj(),
+			},
+			workloads: []kueue.Workload{
+				*reservedGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
+			},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Replicas(0).Obj(),
+			},
+		},
+		"should keep workloads on scale up before the leader StatefulSet is scaled up": {
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Replicas(2).Obj(),
+			statefulSets: []appsv1.StatefulSet{
+				*leaderSts.Clone().Replicas(1).Obj(),
+			},
+			workloads: []kueue.Workload{
+				*reservedGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
+				*reservedGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).Obj(),
+			},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Replicas(2).Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*reservedGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
+				*reservedGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).Obj(),
+			},
+		},
+		"should return an error when the leader StatefulSet has too many replicas": {
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			statefulSets: []appsv1.StatefulSet{
+				*leaderSts.Clone().Replicas(maxLeaderWorkerSetReplicas + 1).Obj(),
+			},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			},
+			wantErr: errInvalidLeaderWorkerSetReplicas,
+		},
+		"should not count the replicas of a worker StatefulSet as groups": {
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Size(3).Obj(),
+			statefulSets: []appsv1.StatefulSet{
+				*statefulset.MakeStatefulSet(testLWS+"-0", testNS).
 					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					OwnerReference(testLWS, gvk).
-					Replicas(3).Partition(2).StatusReplicas(3).
+					OwnerReference(testLWS+"-0", corev1.SchemeGroupVersion.WithKind("Pod")).
+					Replicas(2).
 					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*reservedGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
+			},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Size(3).Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*reservedGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
+			},
+		},
+		"should keep surge workload on a MultiKueue manager during a rolling update": {
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
+				Replicas(2).MaxSurge(intstr.FromInt32(1)).StatusReplicas(3).UpdatedReplicas(1).Obj(),
+			statefulSets: []appsv1.StatefulSet{
+				*leaderSts.Clone().Replicas(3).Obj(),
 			},
 			admissionChecks: []kueue.AdmissionCheck{
 				*utiltestingapi.MakeAdmissionCheck("multikueue").ControllerName(kueue.MultiKueueControllerName).Obj(),
 			},
 			workloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "multikueue", State: kueue.CheckStateReady}).Obj(),
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).ReserveQuotaAt(groupAdmission, now).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "multikueue", State: kueue.CheckStateReady}).Obj(),
+				*multiKueueGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
+				*multiKueueGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).Obj(),
+				*multiKueueGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "2")).Obj(),
 			},
 			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
 				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
-					Replicas(2).MaxSurge(intstr.FromString("50%")).StatusReplicas(3).UpdatedReplicas(1).Obj(),
+					Replicas(2).MaxSurge(intstr.FromInt32(1)).StatusReplicas(3).UpdatedReplicas(1).Obj(),
 			},
 			wantWorkloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "multikueue", State: kueue.CheckStateReady}).Obj(),
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).ReserveQuotaAt(groupAdmission, now).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "multikueue", State: kueue.CheckStateReady}).Obj(),
-				*createdGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "2")).
-					Annotation(constants.ComponentWorkloadIndexAnnotation, "2").Obj(),
-			},
-			wantEvents: []utiltesting.EventRecord{
-				{
-					Key:       types.NamespacedName{Name: testLWS, Namespace: testNS},
-					EventType: corev1.EventTypeNormal,
-					Reason:    jobframework.ReasonCreatedWorkload,
-					Message:   fmt.Sprintf("Created Workload: %s/%s", testNS, GetWorkloadName(testLWS, testLWS, "2")),
-				},
+				*multiKueueGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
+				*multiKueueGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).Obj(),
+				*multiKueueGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "2")).Obj(),
 			},
 		},
-		// On a MultiKueue manager the Pods stay gated, so the LWS controller never removes group 2.
+		// The Pods stay gated, so with maxUnavailable 0 the LWS controller never removes group 1.
 		"should delete excess workload on scale down on a MultiKueue manager": {
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
-				Replicas(2).MaxSurge(intstr.FromInt32(1)).StatusReplicas(3).UpdatedReplicas(3).Obj(),
+				Replicas(1).MaxSurge(intstr.FromInt32(1)).StatusReplicas(2).UpdatedReplicas(2).Obj(),
 			statefulSets: []appsv1.StatefulSet{
-				*statefulset.MakeStatefulSet(testLWS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					OwnerReference(testLWS, gvk).
-					Replicas(3).Partition(0).StatusReplicas(3).
-					Obj(),
+				*leaderSts.Clone().Replicas(2).Obj(),
 			},
 			admissionChecks: []kueue.AdmissionCheck{
 				*utiltestingapi.MakeAdmissionCheck("multikueue").ControllerName(kueue.MultiKueueControllerName).Obj(),
 			},
 			workloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "multikueue", State: kueue.CheckStateReady}).Obj(),
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).ReserveQuotaAt(groupAdmission, now).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "multikueue", State: kueue.CheckStateReady}).Obj(),
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "2")).ReserveQuotaAt(groupAdmission, now).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "multikueue", State: kueue.CheckStateReady}).Obj(),
+				*multiKueueGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
+				*multiKueueGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).Obj(),
 			},
 			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
 				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).
-					Replicas(2).MaxSurge(intstr.FromInt32(1)).StatusReplicas(3).UpdatedReplicas(3).Obj(),
+					Replicas(1).MaxSurge(intstr.FromInt32(1)).StatusReplicas(2).UpdatedReplicas(2).Obj(),
 			},
 			wantWorkloads: []kueue.Workload{
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).ReserveQuotaAt(groupAdmission, now).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "multikueue", State: kueue.CheckStateReady}).Obj(),
-				*groupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).ReserveQuotaAt(groupAdmission, now).
-					AdmissionCheck(kueue.AdmissionCheckState{Name: "multikueue", State: kueue.CheckStateReady}).Obj(),
+				*multiKueueGroupWorkload.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).Obj(),
 			},
 		},
 		"should not return an error when the excess workload is already deleted": {
@@ -3895,7 +3724,6 @@ func TestWorkloadPriorityClassHandlerCreate(t *testing.T) {
 func TestStatefulSetPredicate(t *testing.T) {
 	managedSts := statefulset.MakeStatefulSet(testLWS, testNS).
 		PodTemplateAnnotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
-		Replicas(1).
 		Generation(1)
 
 	cases := map[string]struct {
@@ -3903,7 +3731,7 @@ func TestStatefulSetPredicate(t *testing.T) {
 		newSts *appsv1.StatefulSet
 		want   bool
 	}{
-		"should pass a change of the spec": {
+		"should pass a change of the replicas": {
 			oldSts: managedSts.Clone().Obj(),
 			newSts: managedSts.Clone().Replicas(2).Generation(2).Obj(),
 			want:   true,
@@ -3913,8 +3741,8 @@ func TestStatefulSetPredicate(t *testing.T) {
 			newSts: managedSts.Clone().ReadyReplicas(1).Obj(),
 		},
 		"should ignore a StatefulSet that Kueue does not manage": {
-			oldSts: statefulset.MakeStatefulSet(testLWS, testNS).Replicas(1).Generation(1).Obj(),
-			newSts: statefulset.MakeStatefulSet(testLWS, testNS).Replicas(2).Generation(2).Obj(),
+			oldSts: statefulset.MakeStatefulSet(testLWS, testNS).Generation(1).Obj(),
+			newSts: statefulset.MakeStatefulSet(testLWS, testNS).Generation(2).Obj(),
 		},
 		"should ignore the creation": {
 			newSts: managedSts.Clone().Obj(),
