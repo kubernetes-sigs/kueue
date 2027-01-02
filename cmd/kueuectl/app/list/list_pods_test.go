@@ -19,6 +19,7 @@ package list
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,6 +49,7 @@ import (
 	kueuecmdtesting "sigs.k8s.io/kueue/cmd/kueuectl/app/testing"
 	"sigs.k8s.io/kueue/pkg/constants"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
+	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 )
 
@@ -62,11 +64,14 @@ type podTestCase struct {
 	wantPodsPath string
 	// forObjectReturnsList makes the fake API use a Kubernetes list response for --for.
 	forObjectReturnsList bool
-	wantOut              string
-	wantPodListNames     []string
-	podListFormat        string
-	wantOutErr           string
-	wantErr              string
+	// forObjectListItems, when set, is returned as a list for the --for lookup
+	// instead of the single job object (used for ambiguous --for with -A).
+	forObjectListItems []runtime.Object
+	wantOut            string
+	wantPodListNames   []string
+	podListFormat      string
+	wantOutErr         string
+	wantErr            string
 }
 
 func TestPodCmd(t *testing.T) {
@@ -616,6 +621,40 @@ valid-pod-2   1/1     Running   0          <unknown>
 			wantOutErr: `No resources found.
 `,
 		},
+		"list pods for every --for match across all namespaces": {
+			forObjectListItems: []runtime.Object{
+				testingjob.MakeJob("train", "team-a").UID("uid-a").SetTypeMeta().Obj(),
+				testingjob.MakeJob("train", "team-b").UID("uid-b").SetTypeMeta().Obj(),
+			},
+			pods: []corev1.Pod{
+				*basePod.Clone().
+					Name("train-a").
+					Namespace("team-a").
+					Label(batchv1.JobNameLabel, "train").
+					Obj(),
+				*basePod.Clone().
+					Name("train-b").
+					Namespace("team-b").
+					Label(batchv1.JobNameLabel, "train").
+					Obj(),
+			},
+			mapperGVKs: []schema.GroupVersionKind{
+				{
+					Group:   "batch",
+					Version: "v1",
+					Kind:    "Job",
+				}, {
+					Group:   "",
+					Version: "v1",
+					Kind:    "Pod",
+				},
+			},
+			args: []string{"--for", "job/train", "-A"},
+			wantOut: `NAMESPACE   NAME      READY   STATUS    RESTARTS   AGE
+team-a      train-a   1/1     Running   0          <unknown>
+team-b      train-b   1/1     Running   0          <unknown>
+`,
+		},
 		"valid pods for batch/job type in all namespaces": {
 			job: &batchv1.Job{
 				Kind:      "Job",
@@ -628,12 +667,12 @@ valid-pod-2   1/1     Running   0          <unknown>
 			pods: []corev1.Pod{
 				*basePod.Clone().
 					Name("valid-pod-1").
-					Namespace("dev-team-a").
+					Namespace(metav1.NamespaceDefault).
 					Label(batchv1.JobNameLabel, "sample-job").
 					Obj(),
 				*basePod.Clone().
 					Name("valid-pod-2").
-					Namespace("dev-team-b").
+					Namespace(metav1.NamespaceDefault).
 					Label(batchv1.JobNameLabel, "sample-job").
 					Obj(),
 			},
@@ -649,9 +688,9 @@ valid-pod-2   1/1     Running   0          <unknown>
 				},
 			},
 			args: []string{"--for", "job/sample-job", "-A"},
-			wantOut: `NAMESPACE    NAME          READY   STATUS    RESTARTS   AGE
-dev-team-a   valid-pod-1   1/1     Running   0          <unknown>
-dev-team-b   valid-pod-2   1/1     Running   0          <unknown>
+			wantOut: `NAMESPACE   NAME          READY   STATUS    RESTARTS   AGE
+default     valid-pod-1   1/1     Running   0          <unknown>
+default     valid-pod-2   1/1     Running   0          <unknown>
 `,
 		},
 		"list pods for kubeflow.org/PyTorchJob type": {
@@ -850,6 +889,94 @@ valid-pod-1   1/1     Running   0          <unknown>
 			wantOut: `NAME          READY   STATUS    RESTARTS   AGE
 valid-pod-1   1/1     Running   0          <unknown>
 `,
+		},
+		"list pods for running rayjob when another matching rayjob is still pending": {
+			forObjectListItems: []runtime.Object{
+				&rayv1.RayJob{
+					TypeMeta: metav1.TypeMeta{APIVersion: "ray.io/v1", Kind: "RayJob"},
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "train",
+						Namespace: "team-a",
+					},
+					Status: rayv1.RayJobStatus{RayClusterName: "train-cluster"},
+				},
+				&rayv1.RayJob{
+					TypeMeta: metav1.TypeMeta{APIVersion: "ray.io/v1", Kind: "RayJob"},
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "train",
+						Namespace: "team-b",
+					},
+				},
+			},
+			pods: []corev1.Pod{
+				*basePod.Clone().
+					Name("train-a").
+					Namespace("team-a").
+					Label(rayutils.RayClusterLabelKey, "train-cluster").
+					Obj(),
+				*basePod.Clone().
+					Name("unrelated-b").
+					Namespace("team-b").
+					Obj(),
+			},
+			mapperGVKs: []schema.GroupVersionKind{
+				{
+					Group:   "ray.io",
+					Version: "v1",
+					Kind:    "RayJob",
+				}, {
+					Group:   "",
+					Version: "v1",
+					Kind:    "Pod",
+				},
+			},
+			args: []string{"--for", "rayjob/train", "-A"},
+			wantOut: `NAMESPACE   NAME      READY   STATUS    RESTARTS   AGE
+team-a      train-a   1/1     Running   0          <unknown>
+`,
+		},
+		"pending rayjob with no cluster yet prints no resources found": {
+			job: &rayv1.RayJob{
+				Kind:      "RayJob",
+				Name:      "test-job",
+				Namespace: metav1.NamespaceDefault,
+			},
+			pods: []corev1.Pod{},
+			mapperGVKs: []schema.GroupVersionKind{
+				{
+					Group:   "ray.io",
+					Version: "v1",
+					Kind:    "RayJob",
+				}, {
+					Group:   "",
+					Version: "v1",
+					Kind:    "Pod",
+				},
+			},
+			args:    []string{"--for", "rayjob/test-job"},
+			wantOut: "",
+			wantOutErr: `No resources found in default namespace.
+`,
+		},
+		"unsupported --for kind still errors": {
+			job: &corev1.ConfigMap{
+				Kind:      "ConfigMap",
+				Name:      "test-cm",
+				Namespace: metav1.NamespaceDefault,
+			},
+			mapperGVKs: []schema.GroupVersionKind{
+				{
+					Group:   "",
+					Version: "v1",
+					Kind:    "ConfigMap",
+				}, {
+					Group:   "",
+					Version: "v1",
+					Kind:    "Pod",
+				},
+			},
+			args:    []string{"--for", "configmap/test-cm"},
+			wantErr: "unsupported kind: ConfigMap",
 		},
 		"list pods for ray.io/raycluster type": {
 			job: &rayv1.RayCluster{
@@ -1097,14 +1224,24 @@ func buildTestRuntimeScheme() (*runtime.Scheme, error) {
 // Table content negotiation that only the list request performs. The query
 // of the pod list request is stored in gotPodsQuery and gotPodsPath.
 func mockRESTClient(codec runtime.Codec, tc podTestCase, gotPodsQuery *url.Values, gotPodsPath *string) (*restfake.RESTClient, error) {
-	podList := &corev1.PodList{Items: tc.pods}
-
 	reqPathPrefix := fmt.Sprintf("/namespaces/%s", metav1.NamespaceDefault)
 	if slices.Contains(tc.args, "-A") || slices.Contains(tc.args, "all-namespaces") {
 		reqPathPrefix = ""
 	}
 
-	reqJobKind := strings.ToLower(tc.job.GetObjectKind().GroupVersionKind().Kind) + "s"
+	forObj := tc.job
+	if forObj == nil && len(tc.forObjectListItems) > 0 {
+		forObj = tc.forObjectListItems[0]
+	}
+	if forObj == nil {
+		return nil, errors.New("test case missing --for object fixture")
+	}
+	forMeta, ok := forObj.(metav1.Object)
+	if !ok {
+		return nil, fmt.Errorf("expected metav1.Object --for fixture, got %T", forObj)
+	}
+
+	reqJobKind := strings.ToLower(forObj.GetObjectKind().GroupVersionKind().Kind) + "s"
 	podListPath := fmt.Sprintf("%s/pods", reqPathPrefix)
 	if tc.wantPodsPath != "" {
 		podListPath = tc.wantPodsPath
@@ -1116,11 +1253,17 @@ func mockRESTClient(codec runtime.Codec, tc podTestCase, gotPodsQuery *url.Value
 		Client: restfake.CreateHTTPClient(func(request *http.Request) (*http.Response, error) {
 			// When --for points to a Pod both requests share a path, so they are told
 			// apart by the metadata.name field selector only the --for lookup sends.
-			isForObjectRequest := request.URL.Query().Get("fieldSelector") == fmt.Sprintf("metadata.name=%s", tc.job.(metav1.Object).GetName())
+			isForObjectRequest := request.URL.Query().Get("fieldSelector") == fmt.Sprintf("metadata.name=%s", forMeta.GetName())
 			switch {
 			case isForObjectRequest && request.URL.Path == fmt.Sprintf("%s/%s", reqPathPrefix, reqJobKind):
-				forObject := tc.job
-				if tc.forObjectReturnsList {
+				forObject := forObj
+				if len(tc.forObjectListItems) > 0 {
+					list, err := forObjectList(tc.forObjectListItems)
+					if err != nil {
+						return nil, err
+					}
+					forObject = list
+				} else if tc.forObjectReturnsList {
 					pod, ok := tc.job.(*corev1.Pod)
 					if !ok {
 						return nil, fmt.Errorf("expected Pod --for object, got %T", tc.job)
@@ -1138,18 +1281,19 @@ func mockRESTClient(codec runtime.Codec, tc podTestCase, gotPodsQuery *url.Value
 					Header:     getDefaultHeader(),
 					Body:       io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, forObject))),
 				}, nil
-			case request.URL.Path == podListPath:
+			case request.URL.Path == podListPath || strings.HasSuffix(request.URL.Path, "/pods"):
 				*gotPodsQuery = request.URL.Query()
 				*gotPodsPath = request.URL.Path
+				listedPods := podsForRequest(tc.pods, request.URL.Path)
 				var podRespBody io.ReadCloser
 				if strings.Contains(request.Header.Get("Accept"), "as=Table") {
-					if len(podList.Items) == 0 {
+					if len(listedPods) == 0 {
 						podRespBody = emptyTableObjBody(codec)
 					} else {
-						podRespBody = podTableObjBody(codec, podList.Items...)
+						podRespBody = podTableObjBody(codec, listedPods...)
 					}
 				} else {
-					podRespBody = io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, podList)))
+					podRespBody = io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, &corev1.PodList{Items: listedPods})))
 				}
 				return &http.Response{
 					StatusCode: http.StatusOK,
@@ -1164,6 +1308,58 @@ func mockRESTClient(codec runtime.Codec, tc podTestCase, gotPodsQuery *url.Value
 	}
 
 	return mockRestClient, err
+}
+
+func forObjectList(items []runtime.Object) (runtime.Object, error) {
+	switch items[0].(type) {
+	case *batchv1.Job:
+		jobs := make([]batchv1.Job, 0, len(items))
+		for _, obj := range items {
+			job, ok := obj.(*batchv1.Job)
+			if !ok {
+				return nil, fmt.Errorf("expected *batchv1.Job in forObjectListItems, got %T", obj)
+			}
+			jobs = append(jobs, *job)
+		}
+		jobList := &batchv1.JobList{Items: jobs}
+		jobList.APIVersion = "batch/v1"
+		jobList.Kind = "JobList"
+		return jobList, nil
+	case *rayv1.RayJob:
+		jobs := make([]rayv1.RayJob, 0, len(items))
+		for _, obj := range items {
+			job, ok := obj.(*rayv1.RayJob)
+			if !ok {
+				return nil, fmt.Errorf("expected *rayv1.RayJob in forObjectListItems, got %T", obj)
+			}
+			jobs = append(jobs, *job)
+		}
+		jobList := &rayv1.RayJobList{Items: jobs}
+		jobList.APIVersion = "ray.io/v1"
+		jobList.Kind = "RayJobList"
+		return jobList, nil
+	default:
+		return nil, fmt.Errorf("unsupported --for list item type %T", items[0])
+	}
+}
+
+func podsForRequest(pods []corev1.Pod, path string) []corev1.Pod {
+	const prefix = "/namespaces/"
+	if !strings.HasPrefix(path, prefix) {
+		return pods
+	}
+	rest := strings.TrimPrefix(path, prefix)
+	ns, _, found := strings.Cut(rest, "/")
+	if !found || ns == "" {
+		return pods
+	}
+	filtered := make([]corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if pod.Namespace == ns {
+			filtered = append(filtered, pod)
+		}
+	}
+	return filtered
 }
 
 func getDefaultHeader() http.Header {

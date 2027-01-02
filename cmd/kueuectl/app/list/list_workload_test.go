@@ -51,6 +51,7 @@ import (
 	cmdtesting "sigs.k8s.io/kueue/cmd/kueuectl/app/testing"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 )
 
@@ -1657,6 +1658,98 @@ wl1                          lq1          cq1            PENDING                
 			},
 			wantOutErr: fmt.Sprintf("No resources found in %s namespace.\n", metav1.NamespaceDefault),
 		},
+		"should list workloads for every --for match across all namespaces": {
+			args: []string{"--for", "job.batch/train", "-A"},
+			apiResourceLists: []*metav1.APIResourceList{
+				{
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
+					APIResources: []metav1.APIResource{
+						{
+							SingularName: "job",
+							Kind:         "Job",
+						},
+					},
+				},
+			},
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("wl-a", "team-a").
+					Label(constants.JobUIDLabel, "uid-a").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "train", "uid-a").
+					Queue("lq-a").
+					Active(true).
+					Admission(utiltestingapi.MakeAdmission("cq-a").Obj()).
+					Creation(testStartTime.Add(-2 * time.Hour).Truncate(time.Second)).
+					Obj(),
+				utiltestingapi.MakeWorkload("wl-b", "team-b").
+					Label(constants.JobUIDLabel, "uid-b").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "train", "uid-b").
+					Queue("lq-b").
+					Active(true).
+					Admission(utiltestingapi.MakeAdmission("cq-b").Obj()).
+					Creation(testStartTime.Add(-1 * time.Hour).Truncate(time.Second)).
+					Obj(),
+			},
+			mapperKinds: []schema.GroupVersionKind{
+				batchv1.SchemeGroupVersion.WithKind("Job"),
+			},
+			job: []runtime.Object{
+				testingjob.MakeJob("train", "team-a").UID("uid-a").SetTypeMeta().Obj(),
+				testingjob.MakeJob("train", "team-b").UID("uid-b").SetTypeMeta().Obj(),
+			},
+			wantOut: `NAMESPACE   NAME   JOB TYPE    JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
+team-a      wl-a   job.batch   train      lq-a         cq-a           PENDING                                   120m
+team-b      wl-b   job.batch   train      lq-b         cq-b           PENDING                                   60m
+`,
+			wantListRequests: []listRequest{
+				{LabelSelector: constants.JobUIDLabel + " in (uid-a,uid-b)"},
+			},
+		},
+		"should list labeled and unlabeled workloads for --for matches across namespaces": {
+			args: []string{"--for", "job.batch/train", "-A"},
+			apiResourceLists: []*metav1.APIResourceList{
+				{
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
+					APIResources: []metav1.APIResource{
+						{
+							SingularName: "job",
+							Kind:         "Job",
+						},
+					},
+				},
+			},
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("wl-a", "team-a").
+					Label(constants.JobUIDLabel, "uid-a").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "train", "uid-a").
+					Queue("lq-a").
+					Active(true).
+					Admission(utiltestingapi.MakeAdmission("cq-a").Obj()).
+					Creation(testStartTime.Add(-2 * time.Hour).Truncate(time.Second)).
+					Obj(),
+				utiltestingapi.MakeWorkload("wl-b", "team-b").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "train", "uid-b").
+					Queue("lq-b").
+					Active(true).
+					Admission(utiltestingapi.MakeAdmission("cq-b").Obj()).
+					Creation(testStartTime.Add(-1 * time.Hour).Truncate(time.Second)).
+					Obj(),
+			},
+			mapperKinds: []schema.GroupVersionKind{
+				batchv1.SchemeGroupVersion.WithKind("Job"),
+			},
+			job: []runtime.Object{
+				testingjob.MakeJob("train", "team-a").UID("uid-a").SetTypeMeta().Obj(),
+				testingjob.MakeJob("train", "team-b").UID("uid-b").SetTypeMeta().Obj(),
+			},
+			wantOut: `NAMESPACE   NAME   JOB TYPE    JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
+team-a      wl-a   job.batch   train      lq-a         cq-a           PENDING                                   120m
+team-b      wl-b   job.batch   train      lq-b         cq-b           PENDING                                   60m
+`,
+			wantListRequests: []listRequest{
+				{LabelSelector: constants.JobUIDLabel + " in (uid-a,uid-b)"},
+				{LabelSelector: ""},
+			},
+		},
 		"should print not found error": {
 			wantOutErr: fmt.Sprintf("No resources found in %s namespace.\n", metav1.NamespaceDefault),
 		},
@@ -1707,11 +1800,27 @@ wl1                          lq1          cq1            PENDING                
 					negotiatedSerializer = codecFactory.WithoutConversion()
 				}
 
+				forObject := tc.job[0]
+				if len(tc.job) > 1 {
+					jobs := make([]batchv1.Job, 0, len(tc.job))
+					for _, obj := range tc.job {
+						job, ok := obj.(*batchv1.Job)
+						if !ok {
+							t.Fatalf("expected *batchv1.Job in job fixture, got %T", obj)
+						}
+						jobs = append(jobs, *job)
+					}
+					jobList := &batchv1.JobList{Items: jobs}
+					jobList.APIVersion = "batch/v1"
+					jobList.Kind = "JobList"
+					forObject = jobList
+				}
+
 				tcg.WithRESTClient(&restfake.RESTClient{
 					NegotiatedSerializer: negotiatedSerializer,
 					Resp: &http.Response{
 						StatusCode: http.StatusOK,
-						Body:       io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, tc.job[0]))),
+						Body:       io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, forObject))),
 					},
 				})
 			}

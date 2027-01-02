@@ -24,9 +24,11 @@ import (
 
 	"github.com/spf13/cobra"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/cli-runtime/pkg/printers"
+	"k8s.io/cli-runtime/pkg/resource"
 	"k8s.io/kubectl/pkg/util/templates"
 
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/listlimit"
@@ -43,6 +45,19 @@ var (
 
 	errMultipleActiveFlags = errors.New("only one active flag can be provided")
 )
+
+// unstructuredInfos converts --for lookup results to unstructured objects.
+func unstructuredInfos(infos []*resource.Info) ([]*unstructured.Unstructured, error) {
+	objects := make([]*unstructured.Unstructured, 0, len(infos))
+	for _, info := range infos {
+		obj, ok := info.Object.(*unstructured.Unstructured)
+		if !ok {
+			return nil, fmt.Errorf("unexpected type %T", info.Object)
+		}
+		objects = append(objects, obj)
+	}
+	return objects, nil
+}
 
 func listLongDesc(s string) string {
 	return templates.LongDesc(s) + "\n\n" + listRequestLimitDescription

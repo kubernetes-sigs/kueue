@@ -77,7 +77,7 @@ type WorkloadOptions struct {
 	StatusesFilter     sets.Set[int]
 	forGVK             schema.GroupVersionKind
 	forName            string
-	forObject          *unstructured.Unstructured
+	forObjects         []*unstructured.Unstructured
 
 	UserSpecifiedForObject string
 
@@ -112,7 +112,7 @@ func NewWorkloadCmd(clientGetter clientgetter.ClientGetter, streams genericioopt
 			if err != nil {
 				return err
 			}
-			if len(o.UserSpecifiedForObject) > 0 && o.forObject == nil {
+			if len(o.UserSpecifiedForObject) > 0 && len(o.forObjects) == 0 {
 				return nil
 			}
 			return o.Run(cmd.Context())
@@ -231,11 +231,11 @@ func (o *WorkloadOptions) Complete(clientGetter clientgetter.ClientGetter, cmd *
 			return nil
 		}
 
-		job, ok := infos[0].Object.(*unstructured.Unstructured)
-		if !ok {
-			return fmt.Errorf("unexpected type %T", infos[0].Object)
+		forObjects, err := unstructuredInfos(infos)
+		if err != nil {
+			return err
 		}
-		o.forObject = job
+		o.forObjects = forObjects
 	}
 
 	return nil
@@ -264,50 +264,177 @@ func (o *WorkloadOptions) Run(ctx context.Context) error {
 		namespace = ""
 	}
 
-	if o.forObject == nil {
+	if len(o.forObjects) == 0 {
 		return o.listAndPrint(ctx, namespace, o.LabelSelector, nil, nil)
 	}
 
-	// With --for, Workloads are first searched by the job-uid label. Only when
-	// that search finds nothing at all are they listed again with the user's
-	// selector alone and matched by owner reference, because Workloads that
-	// lack the label can only be found that way. Each search is a single call
-	// below, so the fallback runs at most once.
-	jobUID := o.forObject.GetUID()
-	jobUIDLabelSelector := joinSelectors(o.LabelSelector, fmt.Sprintf("%s=%s", constants.JobUIDLabel, jobUID))
+	// With --for, Workloads are first searched by the job-uid label. Owners
+	// with no labeled Workload are listed again with the user's selector
+	// alone and matched by owner reference, because Workloads that lack the
+	// label can only be found that way.
+	ownerUIDs := o.forOwnerUIDs()
+	jobUIDLabelSelector := joinSelectors(o.LabelSelector, jobUIDSelector(ownerUIDs))
 
 	firstPage, err := o.nextWorkloadPage(ctx, namespace, jobUIDLabelSelector, "")
 	if err != nil {
 		return err
 	}
-	if len(firstPage.Items) == 0 {
-		return o.listAndPrint(ctx, namespace, o.LabelSelector, &jobUID, nil)
-	}
-	return o.listAndPrint(ctx, namespace, jobUIDLabelSelector, nil, firstPage)
-}
 
-// listAndPrint lists the Workloads that match labelSelector and prints them.
-// When ownerUID is set, only Workloads owned by that UID are kept. When
-// firstPage is set, it is used as the first page instead of listing it again.
-func (o *WorkloadOptions) listAndPrint(ctx context.Context, namespace, labelSelector string, ownerUID *types.UID, firstPage *kueue.WorkloadList) error {
-	tabWriter := printers.GetNewTabWriter(o.Out)
-	pager := newPagedListPrinter(o.PrintFlags.OutputFlagSpecified())
-	resources := newListWorkloadResources()
-
-	var totalCount int
-	err := o.forEachWorkloadPage(ctx, namespace, labelSelector, firstPage, func(list *kueue.WorkloadList) error {
-		// Apply the filters that do not need LocalQueues first, so LocalQueues
-		// are only fetched for Workloads that can still be listed.
-		o.filterList(list, ownerUID)
-		printed, err := o.printWorkloadPage(ctx, list, totalCount == 0, pager, tabWriter, resources)
-		totalCount += printed
-		return err
+	matchedUIDs := sets.New[types.UID]()
+	labeledPages := make([]*kueue.WorkloadList, 0, 1)
+	err = o.forEachWorkloadPage(ctx, namespace, jobUIDLabelSelector, firstPage, func(list *kueue.WorkloadList) error {
+		recordMatchedOwnerUIDs(list, ownerUIDs, matchedUIDs)
+		labeledPages = append(labeledPages, list)
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 
-	if totalCount == 0 {
+	missingUIDs := ownerUIDs.Difference(matchedUIDs)
+	if missingUIDs.Len() == 0 {
+		return o.printCollectedWorkloadPages(ctx, labeledPages, nil)
+	}
+	if matchedUIDs.Len() == 0 {
+		return o.listAndPrint(ctx, namespace, o.LabelSelector, ownerUIDs, nil)
+	}
+	return o.printLabeledThenFallback(ctx, namespace, labeledPages, missingUIDs)
+}
+
+func recordMatchedOwnerUIDs(list *kueue.WorkloadList, ownerUIDs, matchedUIDs sets.Set[types.UID]) {
+	for i := range list.Items {
+		uid, ok := list.Items[i].Labels[constants.JobUIDLabel]
+		if !ok {
+			continue
+		}
+		if ownerUIDs.Has(types.UID(uid)) {
+			matchedUIDs.Insert(types.UID(uid))
+		}
+	}
+}
+
+func (o *WorkloadOptions) forOwnerUIDs() sets.Set[types.UID] {
+	uids := sets.New[types.UID]()
+	for _, obj := range o.forObjects {
+		uids.Insert(obj.GetUID())
+	}
+	return uids
+}
+
+func jobUIDSelector(uids sets.Set[types.UID]) string {
+	values := sets.List(uids)
+	if len(values) == 1 {
+		return fmt.Sprintf("%s=%s", constants.JobUIDLabel, values[0])
+	}
+	parts := make([]string, len(values))
+	for i, uid := range values {
+		parts[i] = string(uid)
+	}
+	return fmt.Sprintf("%s in (%s)", constants.JobUIDLabel, strings.Join(parts, ","))
+}
+
+// listAndPrint lists the Workloads that match labelSelector and prints them.
+// When ownerUIDs is set, only Workloads owned by one of those UIDs are kept.
+// When firstPage is set, it is used as the first page instead of listing it again.
+func (o *WorkloadOptions) listAndPrint(ctx context.Context, namespace, labelSelector string, ownerUIDs sets.Set[types.UID], firstPage *kueue.WorkloadList) error {
+	state := newWorkloadPrintState(o)
+	err := o.forEachWorkloadPage(ctx, namespace, labelSelector, firstPage, func(list *kueue.WorkloadList) error {
+		return o.printFilteredWorkloadPage(ctx, list, ownerUIDs, list.Continue == "", state)
+	})
+	if err != nil {
+		return err
+	}
+	return o.finishWorkloadPrint(state)
+}
+
+func (o *WorkloadOptions) printCollectedWorkloadPages(ctx context.Context, pages []*kueue.WorkloadList, ownerUIDs sets.Set[types.UID]) error {
+	state := newWorkloadPrintState(o)
+	for i, page := range pages {
+		if err := o.printFilteredWorkloadPage(ctx, page, ownerUIDs, i == len(pages)-1, state); err != nil {
+			return err
+		}
+	}
+	return o.finishWorkloadPrint(state)
+}
+
+// printLabeledThenFallback prints Workloads found by the job-uid label, then
+// owner-referenced Workloads for the remaining owner UIDs.
+func (o *WorkloadOptions) printLabeledThenFallback(ctx context.Context, namespace string, labeledPages []*kueue.WorkloadList, missingUIDs sets.Set[types.UID]) error {
+	state := newWorkloadPrintState(o)
+	for _, page := range labeledPages {
+		if err := o.printFilteredWorkloadPage(ctx, page, nil, false, state); err != nil {
+			return err
+		}
+	}
+	err := o.forEachWorkloadPage(ctx, namespace, o.LabelSelector, nil, func(list *kueue.WorkloadList) error {
+		return o.printFilteredWorkloadPage(ctx, list, missingUIDs, list.Continue == "", state)
+	})
+	if err != nil {
+		return err
+	}
+	return o.finishWorkloadPrint(state)
+}
+
+type workloadPrintState struct {
+	tabWriter  io.Writer
+	pager      *pagedListPrinter
+	resources  *listWorkloadResources
+	totalCount int
+	seen       sets.Set[string]
+	flush      func() error
+}
+
+func newWorkloadPrintState(o *WorkloadOptions) *workloadPrintState {
+	tabWriter := printers.GetNewTabWriter(o.Out)
+	return &workloadPrintState{
+		tabWriter: tabWriter,
+		pager:     newPagedListPrinter(o.PrintFlags.OutputFlagSpecified()),
+		resources: newListWorkloadResources(),
+		seen:      sets.New[string](),
+		flush:     tabWriter.Flush,
+	}
+}
+
+func (o *WorkloadOptions) printFilteredWorkloadPage(ctx context.Context, list *kueue.WorkloadList, ownerUIDs sets.Set[types.UID], lastPage bool, state *workloadPrintState) error {
+	// Apply the filters that do not need LocalQueues first, so LocalQueues
+	// are only fetched for Workloads that can still be listed.
+	o.filterList(list, ownerUIDs)
+	o.dropSeenWorkloads(list, state.seen)
+	printed, err := o.printWorkloadPage(ctx, list, state.totalCount == 0, lastPage, state.pager, state.tabWriter, state.resources)
+	if err != nil {
+		return err
+	}
+	o.rememberPrintedWorkloads(list, state.seen)
+	state.totalCount += printed
+	return nil
+}
+
+func (o *WorkloadOptions) dropSeenWorkloads(list *kueue.WorkloadList, seen sets.Set[string]) {
+	if len(list.Items) == 0 {
+		return
+	}
+	filteredItems := make([]kueue.Workload, 0, len(list.Items))
+	for _, wl := range list.Items {
+		if seen.Has(workloadKey(&wl)) {
+			continue
+		}
+		filteredItems = append(filteredItems, wl)
+	}
+	list.Items = filteredItems
+}
+
+func (o *WorkloadOptions) rememberPrintedWorkloads(list *kueue.WorkloadList, seen sets.Set[string]) {
+	for i := range list.Items {
+		seen.Insert(workloadKey(&list.Items[i]))
+	}
+}
+
+func workloadKey(wl *kueue.Workload) string {
+	return wl.Namespace + "/" + wl.Name
+}
+
+func (o *WorkloadOptions) finishWorkloadPrint(state *workloadPrintState) error {
+	if state.totalCount == 0 {
 		if !o.AllNamespaces {
 			fmt.Fprintf(o.ErrOut, "No resources found in %s namespace.\n", o.Namespace)
 		} else {
@@ -315,8 +442,7 @@ func (o *WorkloadOptions) listAndPrint(ctx context.Context, namespace, labelSele
 		}
 		return nil
 	}
-
-	return tabWriter.Flush()
+	return state.flush()
 }
 
 // forEachWorkloadPage lists the Workloads that match labelSelector page by
@@ -367,7 +493,7 @@ func (o *WorkloadOptions) nextWorkloadPage(ctx context.Context, namespace, label
 // printWorkloadPage prints one page of Workloads and returns how many it
 // printed. It first drops the Workloads outside the ClusterQueue filter and fetches
 // what the table needs. resources is shared across pages to avoid repeated API reads.
-func (o *WorkloadOptions) printWorkloadPage(ctx context.Context, list *kueue.WorkloadList, headers bool, pager *pagedListPrinter, w io.Writer, resources *listWorkloadResources) (int, error) {
+func (o *WorkloadOptions) printWorkloadPage(ctx context.Context, list *kueue.WorkloadList, headers, lastPage bool, pager *pagedListPrinter, w io.Writer, resources *listWorkloadResources) (int, error) {
 	if err := o.localQueues(ctx, list, resources); err != nil {
 		return 0, err
 	}
@@ -387,20 +513,20 @@ func (o *WorkloadOptions) printWorkloadPage(ctx context.Context, list *kueue.Wor
 		return 0, err
 	}
 
-	if err := pager.printPage(list, list.Continue == "", printer, w); err != nil {
+	if err := pager.printPage(list, lastPage, printer, w); err != nil {
 		return 0, err
 	}
 	return len(list.Items), nil
 }
 
-func (o *WorkloadOptions) filterList(list *kueue.WorkloadList, ownerUID *types.UID) {
+func (o *WorkloadOptions) filterList(list *kueue.WorkloadList, ownerUIDs sets.Set[types.UID]) {
 	if len(list.Items) == 0 {
 		return
 	}
 	filteredItems := make([]kueue.Workload, 0, len(list.Items))
 	for _, wl := range list.Items {
 		if o.filterByLocalQueue(&wl) && o.filterByStatuses(&wl) &&
-			o.filterByOwnerReference(&wl, ownerUID) {
+			o.filterByOwnerReference(&wl, ownerUIDs) {
 			filteredItems = append(filteredItems, wl)
 		}
 	}
@@ -455,13 +581,13 @@ func (o *WorkloadOptions) filterByStatuses(wl *kueue.Workload) bool {
 	return false
 }
 
-func (o *WorkloadOptions) filterByOwnerReference(wl *kueue.Workload, ownerUID *types.UID) bool {
-	if ownerUID == nil {
+func (o *WorkloadOptions) filterByOwnerReference(wl *kueue.Workload, ownerUIDs sets.Set[types.UID]) bool {
+	if ownerUIDs.Len() == 0 {
 		return true
 	}
 
 	for _, ow := range wl.OwnerReferences {
-		if ow.UID == *ownerUID {
+		if ownerUIDs.Has(ow.UID) {
 			return true
 		}
 	}
