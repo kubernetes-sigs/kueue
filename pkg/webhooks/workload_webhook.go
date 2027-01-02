@@ -25,6 +25,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/resource"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -399,6 +400,11 @@ func validateAdmission(obj, oldObj *kueue.Workload, path *field.Path) field.Erro
 	for _, ps := range obj.Spec.PodSets {
 		names.Insert(ps.Name)
 	}
+	// A previously reserved Workload can carry DRA totals admitted before
+	// milli accounting. Let unrelated updates proceed while its admission
+	// stays unchanged. New reservations must satisfy the current scale.
+	unchangedReservation := oldObj != nil && workload.HasQuotaReservation(oldObj) &&
+		equality.Semantic.DeepEqual(admission, oldObj.Status.Admission)
 	assignmentsPath := path.Child("podSetAssignments")
 	for i, ps := range admission.PodSetAssignments {
 		psaPath := assignmentsPath.Index(i)
@@ -407,6 +413,17 @@ func validateAdmission(obj, oldObj *kueue.Workload, path *field.Path) field.Erro
 		}
 		if count := ptr.Deref(ps.Count, 0); count > 0 {
 			for k, v := range ps.ResourceUsage {
+				if k != corev1.ResourceCPU && resources.AccountingScale(k) == 3 {
+					if unchangedReservation {
+						continue
+					}
+					// A sub-milli total can round up to a divisible Amount.
+					// Validate its precision before converting it to milli units.
+					if _, exact := v.AsScale(resource.Milli); !exact {
+						allErrs = append(allErrs, field.Invalid(psaPath.Child("resourceUsage").Key(string(k)), v, "must be a multiple of 1m"))
+						continue
+					}
+				}
 				if resources.AmountFromQuantity(k, v).RemInt64(int64(count)).Sign() != 0 {
 					allErrs = append(allErrs, field.Invalid(psaPath.Child("resourceUsage").Key(string(k)), v, fmt.Sprintf("is not a multiple of %d", count)))
 				}

@@ -29,7 +29,8 @@ import (
 )
 
 // Amount is an exact integer resource amount, in the unit the resource is
-// accounted in: milliCPU for cpu, whole units for everything else. Equal
+// accounted in: milli for CPU and for registered DRA fractional capacity
+// resources, whole units for everything else (see AccountingScale). Equal
 // amounts are held the same way however they were reached.
 type Amount struct {
 	// Makes Amount uncomparable: == would compare the pointer in large.
@@ -51,8 +52,9 @@ var (
 	maxQuantityInt = big.NewInt(math.MaxInt64)
 
 	// A Quantity holds at most MaxInt64 in magnitude in the unit it reports,
-	// and it reports CPU in cores, so this is that ceiling in milli.
-	maxCPUAmount = new(big.Int).Mul(maxQuantityInt, thousandInt)
+	// and a milli-accounted resource is reported in whole units, so this is
+	// that ceiling in milli.
+	maxMilliAmount = new(big.Int).Mul(maxQuantityInt, thousandInt)
 )
 
 // maxQuantityDigits is how many decimal digits maxQuantityInt has.
@@ -99,8 +101,8 @@ func (a Amount) big() *big.Int {
 	return big.NewInt(a.small)
 }
 
-// AmountFromQuantity converts q into the unit name is accounted in, milli for
-// CPU, capped at the magnitude AmountQuantity can report back. A positive
+// AmountFromQuantity converts q into the unit name is accounted in (see
+// AccountingScale), capped at the magnitude AmountQuantity can report back. A positive
 // quantity up to the limit stays on Value or MilliValue, which cannot overflow
 // there and round up as scaledBig does. Past it, for a negative quantity, and
 // for an exponent far from zero, the decimal path keeps the exact amount or
@@ -109,14 +111,15 @@ func AmountFromQuantity(name corev1.ResourceName, q resource.Quantity) Amount {
 	if q.IsZero() {
 		return Amount{}
 	}
+	milli := AccountingScale(name) == 3
 	limit := int64(math.MaxInt64)
-	if name == corev1.ResourceCPU {
+	if milli {
 		limit = math.MaxInt64 / 1000
 	}
 	// CmpInt64 builds 10^n to align a large exponent n, while the float
 	// estimate turns it into 0 or a value past the limit without that cost.
 	if f := q.AsApproximateFloat64(); f > 0 && f <= float64(limit) && q.CmpInt64(limit) <= 0 {
-		if name == corev1.ResourceCPU {
+		if milli {
 			return NewAmount(q.MilliValue())
 		}
 		return NewAmount(q.Value())
@@ -144,9 +147,7 @@ func scaledBig(name corev1.ResourceName, q resource.Quantity) *big.Int {
 		return quantityCapAmount(name, unscaled.Sign())
 	}
 	exp := -int64(d.Scale())
-	if name == corev1.ResourceCPU {
-		exp += 3
-	}
+	exp += int64(AccountingScale(name))
 	if scaledIsBelowOne(unscaled, exp) {
 		// Rounds away from zero, and the divisor below can be too large to build.
 		return big.NewInt(int64(unscaled.Sign()))
@@ -351,9 +352,22 @@ func (a Amount) asSaturatedInt64() int64 {
 }
 
 // AsApproximateFloat64 returns the amount in the resource's standard unit,
-// converting milliCPU to CPU. An amount at or past math.MaxInt64 is reported
-// as +Inf, as the unlimited sentinel was before amounts became exact.
+// converting milli-accounted amounts back from milli. Preserve the previous
+// unlimited threshold for each resource, including large whole DRA charges.
 func (a Amount) AsApproximateFloat64(name corev1.ResourceName) float64 {
+	if name != corev1.ResourceCPU && AccountingScale(name) == 3 {
+		if a.large == nil {
+			return float64(a.small) / 1000
+		}
+		if a.large.Cmp(maxMilliAmount) >= 0 {
+			return math.Inf(1)
+		}
+		if a.large.CmpAbs(maxMilliAmount) > 0 {
+			return float64(math.MinInt64)
+		}
+		f, _ := new(big.Rat).SetFrac(a.large, thousandInt).Float64()
+		return f
+	}
 	if a.CmpInt64(math.MaxInt64) >= 0 {
 		return math.Inf(1)
 	}
@@ -420,8 +434,8 @@ func scaledIsBelowOne(unscaled *big.Int, exp int64) bool {
 // the unit the resource is accounted in.
 func quantityCapAmount(name corev1.ResourceName, sign int) *big.Int {
 	limit := maxQuantityInt
-	if name == corev1.ResourceCPU {
-		limit = maxCPUAmount
+	if AccountingScale(name) == 3 {
+		limit = maxMilliAmount
 	}
 	capped := new(big.Int).Set(limit)
 	if sign < 0 {
@@ -437,12 +451,12 @@ func absAtMost(v, limit int64) bool {
 }
 
 // milliDec returns a as a decimal at milli scale, and false when its magnitude
-// is past what a Quantity carries. Only the CPU boundary uses it, where the
-// amount is held in milli. inf copies the value it is handed, so passing the
+// is past what a Quantity carries. Only milli-accounted resources use it, where
+// the amount is held in milli. inf copies the value it is handed, so passing the
 // stored pointer does not expose it.
 func (a Amount) milliDec() (*inf.Dec, bool) {
 	v := a.big()
-	if v.CmpAbs(maxCPUAmount) > 0 {
+	if v.CmpAbs(maxMilliAmount) > 0 {
 		return nil, false
 	}
 	return inf.NewDecBig(v, 3), true

@@ -38,6 +38,7 @@ import (
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/api"
 	utildqo "sigs.k8s.io/kueue/pkg/util/dqo"
 )
@@ -457,7 +458,7 @@ type remainderEntry struct {
 
 // distributeCapacityProportionally distributes total capacity among participants using the largest-remainder method
 // for deterministic proportional allocation per KEP-12382:
-//  1. Determines the resource scale and unit: milliCPU (1m, scale 3) for CPU; integer (scale 0) for other resources.
+//  1. Uses the accounting scale for CPU, DRA capacity and whole-unit resources.
 //  2. Calculates each participant's floor_i and exact remainder_i = (capacity * specNominal_i) - (floor_i * sumSpecNominal).
 //  3. Calculates the unallocated surplus capacity: diff = capacity - sum(floor_i).
 //  4. Sorts participants by remainder descending. Ties are broken deterministically by object UID (lexicographical).
@@ -486,11 +487,10 @@ func distributeCapacityProportionally(
 
 	// Step 1: Determine the resource scale and unit.
 	// Per KEP-12382, CPU is distributed in milliCPUs (1m, scale 3) because container CPU requests in Kubernetes
-	// are fractional down to millicores. Other resources (e.g. memory in bytes, GPUs, or scalar items) use integer units (scale 0).
-	var scale inf.Scale
-	if resourceName == corev1.ResourceCPU {
-		scale = 3
-	}
+	// are fractional down to millicores. The scale comes from the shared accounting resolution, so a resource
+	// accounted in milli (CPU, DRA fractional capacity) is distributed at milli precision, and resources
+	// accounted in whole units (e.g. memory in bytes, GPUs, or scalar items) use integer units (scale 0).
+	scale := inf.Scale(resources.AccountingScale(resourceName))
 	unitDec := inf.NewDec(1, scale)
 
 	capacityAtScale := new(inf.Dec).Round(capacity.AsDec(), scale, inf.RoundDown)

@@ -5387,3 +5387,215 @@ func TestAliases(t *testing.T) {
 		})
 	}
 }
+
+func TestSumTotalRequestsFromAdmissionReclaimScaling(t *testing.T) {
+	// gpu-fractional stands in for a DRA fractional capacity resource, which
+	// is registered as milli-accounted at startup from the Configuration.
+	resources.SetDRACapacityResources("gpu-fractional")
+	defer resources.SetDRACapacityResources()
+
+	cases := map[string]struct {
+		resource corev1.ResourceName
+		// usage is the total stored in the PodSetAssignment for count Pods.
+		usage string
+		count int32
+		// specCount defaults to count when zero.
+		specCount int32
+		reclaim   int32
+		gateOff   bool
+		want      string
+	}{
+		"fractional pods, nothing reclaimed": {
+			resource: "gpu-fractional",
+			usage:    "1",
+			count:    4,
+			want:     "1",
+		},
+		"fractional pods, one reclaimed": {
+			resource: "gpu-fractional",
+			usage:    "1",
+			count:    4,
+			reclaim:  1,
+			want:     "750m",
+		},
+		"fractional pods, two reclaimed": {
+			resource: "gpu-fractional",
+			usage:    "1",
+			count:    4,
+			reclaim:  2,
+			want:     "500m",
+		},
+		"fractional pods, three reclaimed": {
+			resource: "gpu-fractional",
+			usage:    "1",
+			count:    4,
+			reclaim:  3,
+			want:     "250m",
+		},
+		"fractional pods, all reclaimed": {
+			resource: "gpu-fractional",
+			usage:    "1",
+			count:    4,
+			reclaim:  4,
+			want:     "0",
+		},
+		"fractional pods, one of a thousand reclaimed": {
+			resource: "gpu-fractional",
+			usage:    "1",
+			count:    1000,
+			reclaim:  1,
+			want:     "999m",
+		},
+		"cpu, divisible by count": {
+			resource: corev1.ResourceCPU,
+			usage:    "1000m",
+			count:    4,
+			reclaim:  1,
+			want:     "750m",
+		},
+		"cpu, all reclaimed": {
+			resource: corev1.ResourceCPU,
+			usage:    "1000m",
+			count:    4,
+			reclaim:  4,
+			want:     "0",
+		},
+		"cpu, single pod reclaimed": {
+			resource: corev1.ResourceCPU,
+			usage:    "500m",
+			count:    1,
+			reclaim:  1,
+			want:     "0",
+		},
+		"cpu, reclaim ignored when the feature gate is off": {
+			resource: corev1.ResourceCPU,
+			usage:    "1000m",
+			count:    4,
+			reclaim:  2,
+			gateOff:  true,
+			want:     "1000m",
+		},
+		"cpu, partially admitted count is preserved": {
+			resource:  corev1.ResourceCPU,
+			usage:     "500m",
+			count:     2,
+			specCount: 4,
+			want:      "500m",
+		},
+		"memory, divisible by count": {
+			resource: corev1.ResourceMemory,
+			usage:    "8Gi",
+			count:    4,
+			reclaim:  1,
+			want:     "6Gi",
+		},
+		"memory, large total halved": {
+			resource: corev1.ResourceMemory,
+			usage:    "10P",
+			count:    4,
+			reclaim:  2,
+			want:     "5P",
+		},
+		"whole gpus, single pod": {
+			resource: "gpu-logical",
+			usage:    "2",
+			count:    1,
+			want:     "2",
+		},
+		"whole gpus, divisible by count": {
+			resource: "gpu-logical",
+			usage:    "8",
+			count:    4,
+			reclaim:  1,
+			want:     "6",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ReclaimablePods, !tc.gateOff)
+			_, log := utiltesting.ContextWithLog(t)
+			fakeClock := testingclock.NewFakeClock(time.Now())
+			now := fakeClock.Now()
+			specCount := tc.specCount
+			if specCount == 0 {
+				specCount = tc.count
+			}
+			wl := utiltestingapi.MakeWorkload("test-wl", "default").
+				PodSets(*utiltestingapi.MakePodSet("main", int(specCount)).Obj()).
+				ReserveQuotaAt(
+					utiltestingapi.MakeAdmission("cq").
+						PodSets(
+							utiltestingapi.MakePodSetAssignment("main").
+								ResourceUsage(tc.resource, tc.usage).
+								Count(tc.count).
+								Obj(),
+						).Obj(), now,
+				).
+				ReclaimablePods(kueue.ReclaimablePod{Name: "main", Count: tc.reclaim}).
+				Obj()
+
+			info := NewInfo(log, wl)
+			got := info.SumTotalRequests().AsResourceList()[tc.resource]
+			if !got.Equal(resource.MustParse(tc.want)) {
+				t.Errorf("%s = %s, want %s", tc.resource, got.String(), tc.want)
+			}
+		})
+	}
+}
+
+// Start after DRA preprocessing. Construct admission status from the computed
+// request, using the same quantity conversion as flavor assignment.
+func TestDRAFractionalPreprocessedRoundTrip(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
+	features.SetFeatureGateDuringTest(t, features.ReclaimablePods, true)
+	_, log := utiltesting.ContextWithLog(t)
+	const name corev1.ResourceName = "gpu-fractional"
+	resources.SetDRACapacityResources(name)
+	defer resources.SetDRACapacityResources()
+
+	wl := utiltestingapi.MakeWorkload("test-wl", "default").
+		PodSets(*utiltestingapi.MakePodSet("main", 4).Obj())
+	info := NewInfo(log, wl.Obj(), WithPreprocessedDRAResources(
+		map[kueue.PodSetReference]corev1.ResourceList{
+			"main": {name: resource.MustParse("250m")},
+		}, nil))
+	if len(info.TotalRequests) != 1 {
+		t.Fatalf("got %d PodSets, want 1", len(info.TotalRequests))
+	}
+	ps := info.TotalRequests[0]
+	formatter := resources.NewResourceFormatter()
+	perPod, ok := ps.PerPodRequests.ToResourceList(formatter)[name]
+	if !ok {
+		t.Fatal("missing per-Pod resource")
+	}
+	if !perPod.Equal(resource.MustParse("250m")) {
+		t.Errorf("per Pod = %s, want 250m", perPod.String())
+	}
+	charged, ok := ps.Requests.ToResourceList(formatter)[name]
+	if !ok {
+		t.Fatal("missing total resource")
+	}
+	if !charged.Equal(resource.MustParse("1")) {
+		t.Errorf("total for four Pods = %s, want 1", charged.String())
+	}
+
+	if scaled := ps.ScaledTo(3).Requests.ToResourceList(formatter)[name]; !scaled.Equal(resource.MustParse("750m")) {
+		t.Errorf("scaled pending request = %s, want 750m", scaled.String())
+	}
+	admitted := wl.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+		utiltestingapi.MakePodSetAssignment("main").Flavor(name, "default").
+			ResourceUsage(name, charged.String()).Count(4).Obj(),
+	).Obj(), time.Unix(1, 0)).ReclaimablePods(kueue.ReclaimablePod{Name: "main", Count: 1}).Obj()
+	restored := NewInfo(log, admitted)
+	if scaled := restored.TotalRequests[0].ScaledTo(2).Requests.ToResourceList(formatter)[name]; !scaled.Equal(resource.MustParse("500m")) {
+		t.Errorf("scaled admitted request = %s, want 500m", scaled.String())
+	}
+	got, ok := restored.SumTotalRequests().AsResourceList()[name]
+	if !ok {
+		t.Fatal("missing resource after reclaim")
+	}
+	if !got.Equal(resource.MustParse("750m")) {
+		t.Errorf("restored from total %s after reclaiming one Pod = %s, want 750m", charged.String(), got.String())
+	}
+}

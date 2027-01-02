@@ -37,10 +37,10 @@ const scale = 9
 
 const nanoPerUnit = 1_000_000_000
 
-// A resources.Amount counts CPU in milli and other resources in the units the
+// Convert an accounting unit to billionths of the unit the
 // API reports.
 func baseUnitsPerAmountUnit(name corev1.ResourceName) int64 {
-	if name == corev1.ResourceCPU {
+	if resources.AccountingScale(name) == 3 {
 		return nanoPerUnit / 1000
 	}
 	return nanoPerUnit

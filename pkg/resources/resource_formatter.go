@@ -62,11 +62,18 @@ func (f *ResourceFormatter) usesBinaryFormat(name corev1.ResourceName) bool {
 	return f.binaryFormattedResources.Has(name)
 }
 
-// ResourceQuantity returns v in the appropriate Kubernetes quantity format for name.
+// ResourceQuantity returns v, in the unit name is accounted in, in the
+// appropriate Kubernetes quantity format for name.
 func (f *ResourceFormatter) ResourceQuantity(name corev1.ResourceName, v int64) resource.Quantity {
-	switch name {
-	case corev1.ResourceCPU:
+	if AccountingScale(name) == 3 {
+		// Retain configured byte formatting for exact whole values. Formatting
+		// a fractional quantity as BinarySI could round it to a whole unit.
+		if v%1000 == 0 && f.usesBinaryFormat(name) {
+			return newCanonicalQuantity(v/1000, resource.BinarySI)
+		}
 		return *resource.NewMilliQuantity(v, resource.DecimalSI)
+	}
+	switch name {
 	case corev1.ResourceMemory, corev1.ResourceEphemeralStorage:
 		return newCanonicalQuantity(v, resource.BinarySI)
 	default:
@@ -92,19 +99,25 @@ func (f *ResourceFormatter) ResourceQuantityString(name corev1.ResourceName, v i
 }
 
 // AmountQuantity returns a in the format the API reports name in. A Quantity
-// carries at most MaxInt64 in the unit it reports, cores for CPU, so the scale
+// carries at most MaxInt64 in the unit it reports, whole units for a
+// milli-accounted resource, so the scale
 // is applied before that bound; a magnitude past it is capped with its sign.
 func (f *ResourceFormatter) AmountQuantity(name corev1.ResourceName, a Amount) resource.Quantity {
-	if name == corev1.ResourceCPU {
+	if AccountingScale(name) == 3 {
 		// Everything held in an int64 of milli keeps the path it is on today.
 		if v, ok := a.asInt64(); ok {
 			return f.ResourceQuantity(name, v)
+		}
+		if f.usesBinaryFormat(name) && a.RemInt64(1000).Sign() == 0 {
+			if v, ok := a.QuoInt64(1000).asInt64(); ok && v != math.MinInt64 {
+				return newCanonicalQuantity(v, resource.BinarySI)
+			}
 		}
 		if dec, ok := a.milliDec(); ok {
 			return *resource.NewDecimalQuantity(*dec, resource.DecimalSI)
 		}
 		// ResourceQuantity reads its argument as milli, so the cap is built
-		// here in the cores a CPU Quantity reports.
+		// here in the whole units a Quantity of name reports.
 		return *resource.NewQuantity(quantityCap(a.Sign()), resource.DecimalSI)
 	}
 	// Reported in the whole units it is held in, so the two limits coincide.
@@ -139,13 +152,14 @@ func (f *ResourceFormatter) AmountQuantityString(name corev1.ResourceName, a Amo
 
 // ExactAmountString renders a as the API would when that spelling is the same
 // number, and as the exact accounted value when a Quantity would cap it.
-// CPU is accounted in milli, so that fallback keeps the milli suffix.
+// Milli-accounted resources are held in milli, so that fallback keeps the
+// milli suffix.
 func (f *ResourceFormatter) ExactAmountString(name corev1.ResourceName, a Amount) string {
 	q := f.AmountQuantity(name, a)
 	if AmountFromQuantity(name, q).Equal(a) {
 		return q.String()
 	}
-	if name == corev1.ResourceCPU {
+	if AccountingScale(name) == 3 {
 		return a.String() + "m"
 	}
 	return a.String()
