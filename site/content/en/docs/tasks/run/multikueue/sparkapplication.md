@@ -31,7 +31,7 @@ In every worker cluster:
 
 {{% alert title="Note" color="primary" %}}
 The manager cluster watches the SparkApplications in every worker cluster.
-If a worker cluster does not have the SparkApplication CRD or the access rules above, its MultiKueueCluster becomes inactive.
+If a worker cluster does not have the SparkApplication CRD or the access rules above, the `MultiKueueCluster` stays `Active`, and after `workerLostTimeout` the `Active` condition message reports the failing `SparkApplication` watch.
 Prepare the worker clusters before you enable the SparkApplication integration in the manager cluster.
 {{% /alert %}}
 
