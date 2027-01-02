@@ -243,7 +243,7 @@ into `Admitted` settles.
 | `Pending -> QuotaReserved` while active | Settle the pending entry penalty, when the ClusterQueue admits on usage. |
 | `Pending -> Admitted` while active | Settle it in the same update; without AdmissionChecks, quota reservation and admission happen together. |
 | `QuotaReserved -> Admitted` | No additional settlement. |
-| `QuotaReserved -> Pending` | Keep the settled cost in the decaying history. A later reservation settles a new entry penalty. |
+| `QuotaReserved -> Pending` | Keep the settled cost in the decaying history. A later reservation of the same Workload on the same LocalQueue does not settle another entry penalty. |
 | Deactivated while still holding quota, before settlement | Keep the penalty pending. If the Workload is reactivated with its reservation intact, settle it then. |
 | The Workload can no longer reach the anchor — deleted, finished, moved to another LocalQueue, or left inactive without a reservation | Drop the pending penalty rather than settling it. |
 
@@ -263,18 +263,22 @@ may lag until the burst pauses. The underlying decaying usage history continues 
 This is not unique to the quota-reservation anchor. The existing `Admitted` anchor has the same behavior when
 Workloads are admitted faster than the sampling interval.
 
-**Repeated reservations are charged repeatedly.** The anchor prices reservations rather than one
-lifetime of a Workload. A Workload that loses quota before admission and later reserves again
-settles another entry penalty, where the `Admitted` anchor would have charged it once. This keeps
-reservation churn from being free, but not every retry is tenant-driven: an AdmissionCheck
-returning `Retry`, a preemption before admission, and a stopped ClusterQueue each cause another
-reservation.
+**A Workload is charged one entry penalty per LocalQueue lifetime.**
+The first time the Workload reaches the accounting anchor on a LocalQueue, Kueue settles its
+entry penalty.
+A later crossing of the same anchor on that LocalQueue does not settle another entry penalty.
+This covers admit, evict, and re-admit, and it also covers a reservation lost before admission
+(`QuotaReserved -> Pending -> QuotaReserved`).
+Usage while the Workload holds quota continues to be accounted, without an additional entry
+penalty.
+An AdmissionCheck returning `Retry`, a preemption before admission, and a stopped ClusterQueue
+can each cause another reservation of the same Workload; those retries do not add another entry
+penalty.
 
-Settlement is not deduplicated per Workload and LocalQueue. That gap predates this anchor — at the
-`Admitted` anchor a Workload that is admitted, evicted and admitted again already settles a penalty
-each time — so the underlying deduplication bug is tracked separately in #15221 rather than as a
-condition on this gate. What changes here is how often the repeat is reachable, since a Workload can
-now be charged without ever being admitted.
+The settled identity is kept while the Workload remains on that LocalQueue.
+Kueue forgets it when the Workload is deleted, finishes, moves to another LocalQueue, or is
+replaced by an object with a different UID, so a later object with the same name can be charged
+as a new entry.
 
 **Concurrent admission counts each variant.** With a `ConcurrentAdmissionPolicy`, several variants
 of the same Workload can hold reservations at once, and each contributes to usage, where at the
@@ -330,9 +334,10 @@ In particular:
 * CQ level fair sharing between LQ for both strict FIFO and best effort.
 * Cohort with owned resources, and CQ with guaranteed quota.
 * Under both states of `AdmissionFairSharingAnchorAtQuotaReservation`: which transitions settle a
-  Workload's entry penalty, that each crossing of the anchor settles one, and which LocalQueue usage
-  the consumed history is sampled from, including that a ClusterQueue not admitting on usage keeps
-  sampling admitted usage.
+  Workload's entry penalty, that the first crossing of the anchor on a LocalQueue settles one, that
+  a later crossing of the same Workload on that LocalQueue does not settle another, and which
+  LocalQueue usage the consumed history is sampled from, including that a ClusterQueue not
+  admitting on usage keeps sampling admitted usage.
 
 
 #### Integration tests

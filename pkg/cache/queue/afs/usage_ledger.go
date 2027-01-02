@@ -123,7 +123,8 @@ func (e UsageLedgerEntry) WithoutPenalty(wlKey WorkloadReference) (UsageLedgerEn
 // SettlePenalty removes the Workload's pending record and returns the amount
 // to fold into consumed history. A Workload is charged at most once per
 // LocalQueue: after the first fold the identity is kept, so a later re-push
-// (admit → evict → re-admit) returns nil and folds nothing.
+// (admit → evict → re-admit, or a later reservation after pre-admission
+// quota loss) returns nil and folds nothing.
 func (e UsageLedgerEntry) SettlePenalty(wlKey WorkloadReference) (UsageLedgerEntry, Usage) {
 	e, penalty := e.WithoutPenalty(wlKey)
 	if e.HasSettledPenalty(wlKey) {

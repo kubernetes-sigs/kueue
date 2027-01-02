@@ -2072,9 +2072,10 @@ func TestAfsAccountedUsageReadRace(t *testing.T) {
 	wg.Wait()
 }
 
-// The anchor prices reservations rather than Workloads: a Workload that loses
-// its reservation before admission and reserves again settles a second entry
-// penalty, where the admitted anchor charges it once per admission.
+// A Workload is charged one entry penalty per LocalQueue lifetime. Losing a
+// reservation before admission and reserving again on the same LocalQueue
+// must not settle a second penalty. Usage while holding quota is still
+// accounted without an additional entry penalty.
 func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lqKey := utilqueue.NewLocalQueueReference("ns", "lq")
@@ -2088,20 +2089,23 @@ func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 		Obj()
 	pending := baseWl.Clone().Obj()
 	quotaReserved := baseWl.Clone().ReserveQuotaAt(admission, now).Obj()
+	wlRef := queueafs.WorkloadReference(workload.Key(quotaReserved))
 
 	cases := map[string]struct {
 		atQuotaReservation bool
 		// The fake clock never advances, so every settlement decays with elapsed
 		// zero and the consumed history holds exactly the settled penalties: half
-		// of the 4 CPU request each, from usageSamplingInterval == usageHalfLifeTime.
+		// of the 4 CPU request, from usageSamplingInterval == usageHalfLifeTime.
 		wantAfterFirstMilli  int64
 		wantAfterSecondMilli int64
+		wantSettled          bool
 	}{
 		"the admitted anchor settles neither reservation": {},
-		"the quota-reservation anchor settles both": {
+		"the quota-reservation anchor settles once": {
 			atQuotaReservation:   true,
 			wantAfterFirstMilli:  2_000,
-			wantAfterSecondMilli: 4_000,
+			wantAfterSecondMilli: 2_000,
+			wantSettled:          true,
 		},
 	}
 	for name, tc := range cases {
@@ -2114,7 +2118,7 @@ func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 				penalty := afs.CalculateEntryPenalty(
 					workload.NewInfo(log, quotaReserved).SumTotalRequests(),
 					reconciler.admissionFSConfig)
-				qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(quotaReserved)), penalty, now)
+				qManager.AfsUsageLedger.PushPenalty(lqKey, wlRef, penalty, now)
 				reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
 					ObjectOld: pending.DeepCopy(),
 					ObjectNew: quotaReserved.DeepCopy(),
@@ -2138,6 +2142,10 @@ func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 				ObjectOld: quotaReserved.DeepCopy(),
 				ObjectNew: pending.DeepCopy(),
 			})
+			entry, _ := qManager.AfsUsageLedger.Get(lqKey)
+			if got := entry.HasSettledPenalty(wlRef); got != tc.wantSettled {
+				t.Errorf("after reservation loss: HasSettledPenalty() = %t, want %t", got, tc.wantSettled)
+			}
 			reserve()
 			if got := consumedMilli(); got != tc.wantAfterSecondMilli {
 				t.Errorf("after the second reservation: want %dm consumed, got %dm", tc.wantAfterSecondMilli, got)
@@ -4722,7 +4730,7 @@ func TestAdmitEvictReadmitDoesNotDoubleChargeAfsEntryPenalty(t *testing.T) {
 	if !found {
 		t.Fatal("expected an AfsUsageLedger entry after re-admission")
 	}
-	if got := entry.Usage.AsResourceList()[corev1.ResourceCPU]; got.Cmp(firstCPU) != 0 {
+	if got := entry.Usage.AsResourceList()[corev1.ResourceCPU]; !got.Equal(firstCPU) {
 		t.Errorf("consumed CPU after admit → evict → re-admit = %s, want %s (folded once)", got.String(), firstCPU.String())
 	}
 	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
@@ -4908,7 +4916,7 @@ func TestDifferentUIDUpdateDoesNotInheritSettledAfsEntryPenalty(t *testing.T) {
 	}
 	wantCPU := firstCPU.DeepCopy()
 	wantCPU.Add(firstCPU)
-	if got := entry.Usage.AsResourceList()[corev1.ResourceCPU]; got.Cmp(wantCPU) != 0 {
+	if got := entry.Usage.AsResourceList()[corev1.ResourceCPU]; !got.Equal(wantCPU) {
 		t.Errorf("consumed CPU after UID replacement = %s, want %s (both first-entry penalties)", got.String(), wantCPU.String())
 	}
 	if !entry.HasSettledPenalty(wlRef) {

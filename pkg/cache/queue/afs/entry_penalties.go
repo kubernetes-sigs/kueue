@@ -23,8 +23,9 @@ import (
 // PushPenalty records the entry penalty a Workload's reservation costs its
 // LocalQueue, replacing the Workload's previous record so a re-assumed Workload
 // cannot stack a second penalty. A Workload that has already settled on this
-// LocalQueue is left unchanged, so admit → evict → re-admit cannot inflate
-// pending usage after the first charge. now stamps a newly created entry's
+// LocalQueue is left unchanged, so admit → evict → re-admit and a later
+// reservation after pre-admission quota loss cannot inflate pending usage
+// after the first charge. now stamps a newly created entry's
 // LastUpdate so the first decay elapses from the push rather than from the
 // zero time; such an entry carries StatusAccounted=false so the persisted
 // status is still merged.
